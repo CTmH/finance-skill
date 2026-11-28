@@ -1,6 +1,6 @@
 # Personal finance Skill
 
-[SKILL.md](SKILL.md) is the agent entry point. Install the complete `finance/` folder in the harness's Skill search path. Nanobot discovers `skills/finance/SKILL.md` in its agent workspace and can invoke it as `$finance`. The harness needs shell and file access, and network access for online providers. Mainland data are fetched directly with AKShare from the locked `market` extra. [Agent Skills specification](https://agentskills.io/specification) · [AKShare](https://github.com/akfamily/akshare)
+Install the complete `finance/` folder in your agent harness's skill directory. The harness loads `finance/SKILL.md` as the entry point. To use the skill, ask your agent to use `finance` for the task. The harness needs shell and file access, plus network access for online providers. Mainland market data are fetched directly with AKShare from the locked `market` extra. [Skill entry point](SKILL.md) · [Agent Skills specification](https://agentskills.io/specification) · [AKShare](https://github.com/akfamily/akshare)
 
 The Skill requires Python 3.14 or later. From the Skill directory:
 
