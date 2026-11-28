@@ -1,0 +1,51 @@
+# Market data providers
+
+## Provider scripts and mixed batches
+
+Use the same arguments with `yf_query.py` and `ak_query.py`. Symbols may be positional or supplied as repeated `--instrument` options. Both support `--type daily|quote|news`, with daily bars as the default. Dates are inclusive. Use `--since` and optionally `--until`, or a rolling `--days` window with optional `--until`. Quotes always return the latest available observation. Headlines use each provider's recent feed. Date filters and `--limit` narrow the output, while the feeds may omit older articles. AKShare headlines are available for mainland stocks.
+
+```sh
+uv run --locked --extra market python scripts/yf_query.py AAPL BTC-USD --days 7
+uv run --locked --extra market python scripts/ak_query.py SH:600000 --type news --limit 5
+uv run --locked --extra market python scripts/market_batch.py AAPL SH:510300 --days 7 --format csv
+uv run --locked --extra market python scripts/market_batch.py --watchlist --days 7 --save
+```
+
+`market_batch.py` routes mixed symbols to their providers and may use `--watchlist` in place of explicit symbols. JSON includes per-symbol errors. Daily queries also support CSV, with errors on stderr. Add `--save` to archive daily rows to initialized storage, using `--data-dir` or `FINANCE_HOME`. Add `--extra tables` for XLSX or Parquet storage. Batch daily JSON accepts `--include-news` to return recent headlines alongside bars. Reference FX pairs such as `USD/ZAR` are available with the batch quote type. [Yahoo ticker news API](https://ranaroussi.github.io/yfinance/reference/api/yfinance.Ticker.get_news.html)
+
+## Bundled tools
+
+From the Skill directory:
+
+```sh
+uv run --locked --extra market python scripts/market_quote.py AAPL
+uv run --locked --extra market python scripts/market_quote.py USD/ZAR
+uv run --locked --extra market python scripts/market_series.py BTC-USD --days 30
+uv run --locked --extra market python scripts/market_quote.py AAPL --save
+uv run --locked --extra market python scripts/market_series.py BTC-USD --days 7 --save
+```
+
+Daily CSV columns are `date,open,high,low,close,adj_close,volume`. The end date excludes today in Shanghai for mainland instruments and today in UTC for Yahoo. Keep the provider's split-adjusted, distribution-adjusted and regular quote conventions distinct. Use a reported market timestamp or the bar date, and identify delays. The no-key FX endpoint provides current reference rates, generally updated daily. Historical valuations require a same-date historical FX source. Attribute rates when shown. [Yahoo history API](https://ranaroussi.github.io/yfinance/reference/yfinance.price_history.html) · [Rates by Exchange Rate API](https://www.exchangerate-api.com)
+
+Use `--no-cache` for a one-off lookup without persistent provider caches. Otherwise, bundled quote caching uses `.cache/market-tracker/` in the command working directory. Both `finance.py track` and `market_watchlist.py` use the SQLite-backed watchlist. An old JSON watchlist can be previewed and imported through `finance.py track import-legacy`.
+
+For Yahoo symbols, `--save` writes completed daily bars to the initialized storage directory (`FINANCE_HOME` or `--data-dir`). Quote output still shows the latest quote, while its `archive` field identifies the completed bar saved. The history command keeps CSV on stdout. The archive stores Yahoo's `Close` with its split convention and does not use the distribution-adjusted `Adj Close` for valuation. Add `--extra tables` if the configured archive is XLSX or Parquet.
+
+## Mainland China and gold through AKShare
+
+Use the locked `market` extra. The same provider serves interactive requests and scheduled runs.
+
+```sh
+uv run --locked --extra market python scripts/finance.py market collect --instrument SH:600000 --since 2026-11-23 --until 2026-11-27
+uv run --locked --extra market python scripts/finance.py market collect --instrument SH:000300 --instrument SH:510300 --instrument SGE:AU99.99
+uv run --locked --extra market python scripts/finance.py market news --instrument SH:600000
+```
+`market collect` returns normalized rows, the latest session and any errors per instrument. The two dates are inclusive and default to an 11-day window ending on the current Shanghai date. Add `--save` after initializing storage to archive the rows. The bundled quote, series and watchlist entry points also route qualified mainland codes through AKShare. The latest quote is a daily observation with a session date. Treat an in-progress session accordingly.
+
+The adapter uses `stock_zh_a_hist_em` for A-shares, `index_zh_daily_sina` for supported indices, `fund_etf_hist_em` for ETFs, and `spot_hist_sge` for `SGE:AU99.99`. Prices use the provider's unadjusted daily series. Index points, CNY per gram and share prices stay distinct. Treat stale sessions, holidays and missing symbols explicitly. Equity headline results from `stock_news_em` retain original titles and URLs; use exchange or issuer filings to verify material announcements. [AKShare](https://github.com/akfamily/akshare) · [CNINFO announcements](https://www.cninfo.com.cn/) · [SGE daily prices](https://www.sge.com.cn/sjzx/quotation_daily_new)
+
+Track BTC and ETH as market indicators by default. Their prices and volumes describe market behavior; stronger liquidity claims need additional evidence. Include crypto in an investment policy only after verifying applicable jurisdiction and channel and obtaining user risk acceptance, an explicit target and a cap.
+
+## Basic harness search fallback
+
+Use the bundled provider or declared MCP tool first. If it fails, returns stale data, or omits requested information, use the harness's basic search/browser when available. For instance, use the exchange's dated price page for a daily close, the issuer's filing for an announcement, or the central bank release for a policy change. Open the original page and verify the instrument, session or publication time, currency, unit, and price basis where relevant. Save the source URL and name the fallback source. Treat a search snippet or unsupported quote as a lead. If no verifiable replacement is available, preserve the coverage gap and continue with the remaining evidence.

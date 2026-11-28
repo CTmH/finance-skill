@@ -1,0 +1,237 @@
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from unittest.mock import Mock, patch
+from decimal import Decimal
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "finance.py"
+DAY = "2026-11-27"
+
+
+class FinanceTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / "finance"
+
+    def run_finance(self, *args, data=None, fails=False):
+        response = subprocess.run(
+            [sys.executable, str(SCRIPT), "--data-dir", str(self.home), *args],
+            input=json.dumps(data, ensure_ascii=False) if data is not None else None,
+            text=True, capture_output=True, timeout=20,
+        )
+        if fails:
+            self.assertNotEqual(response.returncode, 0, response.stdout)
+            return response.stderr
+        self.assertEqual(response.returncode, 0, response.stderr)
+        return json.loads(response.stdout)
+
+    def test_setup_and_reports(self):
+        self.assertEqual(self.run_finance("scheduled", "--as-of", DAY)["status"], "needs_setup")
+        self.assertFalse(self.home.exists())
+        self.run_finance("init", "--language", "ru", "--confirm")
+        report = {
+            "kind": "central_bank", "title": "Решение центрального банка", "summary": "Снижение резервных требований.",
+            "sources": [{"url": "https://example.org/release", "title": "央行公告"}],
+            "source_language": "zh-Hans", "tags": ["reserve_requirement_cut"], "entities": ["pboc"],
+            "sections": [{"heading": "原文", "body": "央行降准，关注黄金。"}],
+            "published_at": DAY,
+        }
+        result = self.run_finance("report", "ingest", "--input", "-", data=report)
+        self.assertEqual(result["revision"], 1)
+        for term in ("RRR cut", "降准", "黄金", "PBoC RRR cut", "reserve requirement reduction"):
+            result = self.run_finance("report", "search", "--query", term)
+            self.assertEqual(result[0]["content_language"], "ru")
+        self.assertTrue(self.run_finance("report", "search", "--tag", "RRR cut", "--entity", "人民银行"))
+        self.run_finance("language", "en", "--confirm")
+        self.assertTrue(self.run_finance("report", "ingest", "--input", "-", data={**report, "content_language": "ru"})["reused"])
+        revised = self.run_finance("report", "ingest", "--input", "-",
+                                   data={**report, "content_language": "ru", "summary": "Обновлено."})
+        self.assertEqual(revised["revision"], 2)
+        self.assertEqual(self.run_finance("report", "get", str(revised["id"]), "--section", "0")["sections"][0]["body"],
+                         "央行降准，关注黄金。")
+
+    def add_profile(self):
+        data = dict.fromkeys(("goals", "horizon", "risk_tolerance", "loss_capacity", "emergency_reserve",
+                              "preferences", "jurisdiction", "trading_window", "response_time"), "Example")
+        data.update(document="Example", base_currency="USD", timezone="Europe/Moscow",
+                    policy={"weights": {"cash": 5000, "stock": 5000}, "drift_bps": 200})
+        self.assertTrue(self.run_finance("profile", "--input", "-", data=data)["preview"])
+        self.assertIsNone(self.run_finance("profile"))
+        self.run_finance("profile", "--input", "-", "--confirm", data=data)
+
+    def test_global_mode_and_ledger(self):
+        self.run_finance("init", "--language", "en", "--confirm")
+        self.add_profile()
+        self.run_finance("mode", "approximate", "--confirm")
+        self.run_finance("approximate", "--input", "-", "--confirm", data={
+            "as_of": DAY, "currency": "USD", "available_low": "400", "available_high": "550",
+            "allocations": {"stock": [6000, 7000], "cash": [3000, 4000]},
+        })
+        draft = self.run_finance("scheduled", "--as-of", DAY)
+        statuses = {row["asset_class"]: row["status"] for row in draft["portfolio"]["allocations"]}
+        self.assertEqual(statuses, {"cash": "below", "stock": "above"})
+        self.assertNotIn("available_cash_range", draft["portfolio"])
+        self.run_finance("mode", "exact", "--confirm")
+        args = ("ledger", "import", "accounts", "--input", "-", "--confirm")
+        account = {"id": "example", "alias": "private household account"}
+        self.run_finance(*args, data=[account])
+        self.assertEqual(self.run_finance(*args, data=[account])["duplicates"], 1)
+        self.run_finance(*args, data=[{"id": "transient", "alias": "Transient"}, {**account, "alias": "Conflict"}], fails=True)
+        self.assertEqual(self.run_finance(*args, data=[{"id": "transient", "alias": "Transient"}])["inserted"], 1)
+        self.run_finance("ledger", "import", "opening", "--input", "-", "--confirm", data=[
+            {"account_id": "example", "as_of": DAY, "instrument": "USD", "currency": "USD", "asset_class": "cash", "quantity": "1000"},
+            {"account_id": "example", "as_of": DAY, "instrument": "US:TEST", "currency": "USD", "asset_class": "stock", "quantity": "2"},
+        ])
+        self.run_finance("market", "ingest", "--input", "-", data=[{
+            "instrument": "US:TEST", "market": "US", "date": DAY, "currency": "USD", "unit": "share",
+            "basis": "raw", "source": "Fixture", "close": "200",
+        }])
+        report = self.run_finance("portfolio", "--as-of", DAY)
+        self.assertEqual(report["total_value_base"], "1400")
+        events = ("ledger", "import", "events", "--input", "-", "--confirm")
+        event = {"account_id": "example", "external_id": "trade", "occurred_at": DAY + "T23:00:00+03:00",
+                 "event_type": "buy", "currency": "USD", "instrument": "US:TEST", "asset_class": "stock",
+                 "quantity_delta": "1.0", "cash_delta": "-195", "fee": "5"}
+        self.run_finance(*events, data=[event])
+        self.assertEqual(self.run_finance(*events, data=[{**event, "quantity_delta": "1"}])["duplicates"], 1)
+        late = {**event, "external_id": "late", "occurred_at": "2026-11-28T00:10:00+03:00"}
+        self.run_finance(*events, data=[late])
+        for extension in ("csv", "xlsx", "parquet"):
+            dest = str(self.home / f"exports.{extension}")
+            self.run_finance("ledger", "export", "events", "--input", dest, "--confirm")
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(Path(dest).stat().st_mode), 0o600)
+            replay = self.run_finance("ledger", "import", "events", "--input", dest)
+            self.assertEqual(replay, {"preview": True, "inserted": 0, "duplicates": 2})
+        revised = self.run_finance("portfolio", "--as-of", DAY)
+        allocations = {item["asset_class"]: Decimal(item["value_base"]) for item in revised["allocations"]}
+        self.assertEqual(allocations, {"stock": 600, "cash": 800})
+        self.assertNotIn("total_value_base", self.run_finance("scheduled", "--as-of", DAY)["portfolio"])
+        private = self.run_finance("report", "ingest", "--input", "-", "--private", data={
+            "kind": "analysis", "title": "Exact", "summary": "Private example", "sources": [],
+        })
+        self.run_finance("report", "get", str(private["id"]), fails=True)
+        self.run_finance("mode", "approximate", "--history", "retain", "--confirm")
+        self.run_finance("report", "get", str(private["id"]), "--private", fails=True)
+        self.run_finance("mode", "exact", "--confirm")
+        self.run_finance("report", "get", str(private["id"]), "--private")
+        self.assertTrue(self.run_finance("report", "search", "--query", "Private example", "--private"))
+        self.run_finance("mode", "privacy", "--history", "delete", "--confirm")
+        self.run_finance("mode", "exact", "--confirm")
+        self.run_finance("report", "get", str(private["id"]), "--private", fails=True)
+        self.assertFalse(self.run_finance("report", "search", "--query", "Private example", "--private"))
+        self.assertEqual(self.run_finance("portfolio", "--as-of", DAY)["status"], "incomplete_valuation")
+
+    def test_market_round_trips(self):
+        row = {"instrument": "SH:600000", "market": "SH", "date": DAY, "currency": "CNY",
+               "unit": "share", "basis": "raw", "source": "Fixture", "close": "10.25"}
+        for style in ("csv", "xlsx", "parquet"):
+            with self.subTest(style=style):
+                self.home = self.home.parent / style
+                self.run_finance("init", "--language", "en", "--market-format", style, "--confirm")
+                for _ in range(2):
+                    self.run_finance("market", "ingest", "--input", "-", data=[row, {**row, "source": "Other"}])
+                records = self.run_finance("market", "history", "--instrument", "SH:600000")
+                self.assertEqual(len(records), 2)
+                self.assertTrue(all(record["close"] == "10.25" for record in records))
+
+    def test_akshare_and_external_evidence(self):
+        import pandas as pd
+
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import finance
+        import finance_yahoo
+
+        ak = Mock()
+        ak.stock_zh_a_hist_em.return_value = pd.DataFrame([
+            {"日期": "2026-11-26", "收盘": "10.0"}, {"日期": DAY, "收盘": "11.00"},
+        ])
+        ak.stock_news_em.return_value = pd.DataFrame([{
+            "新闻标题": "示例标题", "新闻链接": "https://example.org/announcement",
+            "发布时间": DAY + " 16:00:00", "文章来源": "Example",
+        }])
+        ak.fund_etf_hist_em.side_effect = TimeoutError("upstream timeout")
+
+        def yahoo_history(symbol, *args, **kwargs):
+            if symbol == "AAPL":
+                raise TimeoutError("Yahoo upstream timeout")
+            self.assertEqual(symbol, "BTC-USD")
+            data = pd.DataFrame([{"date": pd.Timestamp(DAY).date(), "close": 100.0,
+                                  "open": 95.0, "high": 102.0, "low": 93.0, "volume": 8}])
+            return data, {"currency": "USD", "exchangeName": "CCC", "instrumentType": "CRYPTOCURRENCY",
+                          "exchangeTimezoneName": "UTC"}
+
+        def direct(*args):
+            with patch.object(finance.cn_market, "client", return_value=ak):
+                with patch.object(finance_yahoo, "daily_history", side_effect=yahoo_history):
+                    return finance.run(finance.parser().parse_args(["--data-dir", str(self.home), *args]))
+
+        look_up = direct("market", "collect", "--instrument", "SH:600000", "--until", DAY)
+        self.assertFalse(self.home.exists())
+        self.assertEqual(look_up["observations"][-1]["source"], "AKShare/stock_zh_a_hist_em")
+        headline = direct("market", "news", "--instrument", "SH:600000", "--until", DAY)[0]
+        self.assertEqual(headline["published_at"], DAY + "T08:00:00+00:00")
+        self.run_finance("init", "--language", "en", "--confirm")
+        saved = direct("market", "collect", "--instrument", "SH:600000", "--until", DAY, "--save")
+        self.assertEqual(saved["archive"]["received_unique"], 2)
+        self.run_finance("market", "ingest", "--input", "-", data=[{
+            "instrument": "SGE:AU99.99", "market": "SGE", "date": DAY, "currency": "CNY", "unit": "gram",
+            "basis": "raw", "source": "Shanghai Gold Exchange", "source_url": "https://www.sge.com.cn/sjzx/quotation_daily_new",
+            "close": "760",
+        }])
+        analysis = {"kind": "analysis", "title": "Industry evidence", "summary": "Third-party observation.",
+                    "published_at": DAY, "sources": [{"url": "https://example.org/source"}]}
+        self.run_finance("report", "ingest", "--input", "-", data=analysis)
+        brief = self.run_finance("scheduled", "--as-of", DAY)
+        self.assertEqual(brief["market_changes"][0]["change_pct"], "10")
+        self.assertEqual(brief["public_reports"][0]["title"], analysis["title"])
+        gold = next(row for row in brief["public_observations"] if row["market"] == "SGE")
+        self.assertEqual(gold["source_url"], "https://www.sge.com.cn/sjzx/quotation_daily_new")
+        self.run_finance("track", "add", "SH:600000")
+        self.run_finance("track", "add", "SH:510300")
+        self.run_finance("track", "add", "BTC-USD")
+        self.run_finance("track", "add", "AAPL")
+        self.run_finance("track", "add", "USD/ZAR")
+        brief = direct("scheduled", "--as-of", DAY, "--collect")
+        self.assertEqual(brief["mainland_collection"]["errors"][0]["instrument"], "SH:510300")
+        self.assertEqual(brief["mainland_collection"]["headlines"], [headline])
+        self.assertEqual(brief["yahoo_collection"]["errors"][0]["instrument"], "AAPL")
+        self.assertEqual(brief["yahoo_collection"]["skipped_reference_fx"], ["USD/ZAR"])
+        repeat = direct("scheduled", "--as-of", DAY, "--collect")
+        self.assertEqual(repeat["public_observations"], brief["public_observations"])
+        self.assertEqual([item["instrument"] for item in repeat["public_observations"]], ["BTC-USD", "SH:600000"])
+        self.assertEqual(repeat["public_observations"][0]["unit"], "coin")
+        overrides = direct("scheduled", "--as-of", DAY, "--collect", "--instrument", "SH:600000", "--days", "1", "--no-news")
+        self.assertEqual(overrides["mainland_collection"]["headlines"], [])
+        self.assertEqual(overrides["yahoo_collection"]["results"], [])
+        self.assertEqual([row["instrument"] for row in overrides["public_observations"]], ["SH:600000"])
+
+    def test_yahoo_archive_requires_completed_session(self):
+        import pandas as pd
+
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        from finance_yahoo import archive_rows
+
+        frame = pd.DataFrame([{"date": pd.Timestamp(DAY).date(), "open": 110, "high": 120,
+                               "low": 100, "close": 115, "volume": 20}])
+        metadata = {"currency": "GBp", "instrumentType": "EQUITY", "exchangeTimezoneName": "Europe/London",
+                    "currentTradingPeriod": {"regular": {"start": datetime.fromisoformat(DAY + "T08:00:00+00:00"),
+                                                         "end": datetime.fromisoformat(DAY + "T16:30:00+00:00")}}}
+        before_close = datetime.fromisoformat(DAY + "T16:00:00+00:00")
+        after_close = datetime.fromisoformat(DAY + "T17:00:00+00:00")
+        self.assertEqual(archive_rows("VOD.L", frame, metadata, now=before_close), [])
+        archived = archive_rows("VOD.L", frame, metadata, now=after_close)
+        self.assertEqual((archived[0]["currency"], archived[0]["close"], archived[0]["unit"]), ("GBP", "1.15", "share"))
+
+
+if __name__ == "__main__":
+    unittest.main()
