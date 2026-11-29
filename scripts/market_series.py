@@ -28,8 +28,8 @@ def main() -> None:
         parser.error("a symbol and a positive --days are required")
     if parse_fx_pair(symbol):
         raise SystemExit(
-            "Historical FX is unavailable from the no-key ExchangeRate-API endpoint. "
-            "Use market_quote.py for the current daily reference rate."
+            "Use market_batch.py with --type daily for historical FX. "
+            "Use market_quote.py for the latest reference rate."
         )
     if finance_akshare.mainland(symbol):
         if args.save:

@@ -12,7 +12,7 @@ uv run --locked --extra market python scripts/market_batch.py AAPL SH:510300 --d
 uv run --locked --extra market python scripts/market_batch.py --watchlist --days 7 --save
 ```
 
-`market_batch.py` routes mixed symbols to their providers and may use `--watchlist` in place of explicit symbols. JSON includes per-symbol errors. Daily queries also support CSV, with errors on stderr. Add `--save` to archive daily rows to initialized storage, using `--data-dir` or `FINANCE_HOME`. Add `--extra tables` for XLSX or Parquet storage. Batch daily JSON accepts `--include-news` to return recent headlines alongside bars. Reference FX pairs such as `USD/ZAR` are available with the batch quote type. [Yahoo ticker news API](https://ranaroussi.github.io/yfinance/reference/api/yfinance.Ticker.get_news.html)
+`market_batch.py` routes mixed symbols to their providers and may use `--watchlist` in place of explicit symbols. JSON includes per-symbol errors. Daily queries also support CSV, with errors on stderr. Add `--save` to archive daily rows to initialized storage, using `--data-dir` or `FINANCE_HOME`. Add `--extra tables` for XLSX or Parquet storage. Batch daily JSON accepts `--include-news` to return recent headlines alongside bars. Fiat pairs such as `HKD/CNY` support both `quote` and [daily historical FX](#historical-reference-fx). [Yahoo ticker news API](https://ranaroussi.github.io/yfinance/reference/api/yfinance.Ticker.get_news.html)
 
 `yf_query.py`, `market_batch.py`, the scheduled collector, and the bundled quote and history scripts use AKShare's Sina daily history when Yahoo returns a rate-limit error (HTTP 429 or `YFRateLimitError`) for a supported US or Hong Kong stock. Use `ak_query.py` to select Sina directly. Sina accepts plain US tickers such as `AAPL` and standard HKD tickers such as `0700.HK`. The fallback preserves the requested instrument and labels the source as `AKShare/stock_us_hist_sina` or `AKShare/stock_hk_hist_sina`. A Sina quote is the latest completed daily close with its session date. Headlines and other Yahoo stock formats use their existing providers. [AKShare changelog](https://github.com/akfamily/akshare/blob/main/docs/changelog.md)
 
@@ -33,6 +33,16 @@ Daily CSV columns are `date,open,high,low,close,adj_close,volume`. The end date 
 Use `--no-cache` for a one-off lookup without persistent provider caches. Otherwise, bundled quote caching uses `.cache/market-tracker/` in the command working directory. Both `finance.py track` and `market_watchlist.py` use the SQLite-backed watchlist. An old JSON watchlist can be previewed and imported through `finance.py track import-legacy`.
 
 For Yahoo symbols, `--save` writes completed daily bars to the initialized storage directory (`FINANCE_HOME` or `--data-dir`). Quote output shows the latest quote, and its `archive` field identifies the completed bar saved. The history command keeps CSV on stdout and reports a Sina fallback on stderr. Sina uses unadjusted bars and leaves `adj_close` blank. The archive stores Yahoo's `Close` with its split convention and does not use the distribution-adjusted `Adj Close` for valuation. Add `--extra tables` if the configured archive is XLSX or Parquet.
+
+## Historical reference FX
+
+```sh
+uv run --locked --extra market python scripts/market_batch.py HKD/CNY --type daily --since 2026-11-27 --until 2026-11-27 --save
+```
+
+The daily batch returns `fx_collection` and archives dated observations when `--save` is set. `HKD/CNY` first uses the CFETS central parity table published by SAFE, converting its CNY per 100 HKD to CNY per HKD. For gaps and other supported pairs, use the ECB's daily EUR reference rates. Cross rates use both legs from the same observation date. Source dates, rate direction and provenance are recorded in each row. Weekend and holiday gaps may remain. Keep `--type quote` for the latest ExchangeRate-API reference rate with its provider timestamp. [SAFE parity data and units](https://www.safe.gov.cn/safe/rmbhlzjj/) · [ECB daily reference rate API](https://data.ecb.europa.eu/help/api/data)
+
+UnionPay International card reference rates are the last fallback for supported settlement currencies. Daily history checks up to 31 missing weekdays per request, newest first, and archives each returned rate under its published date. Query smaller date ranges for older gaps. For `--type quote`, if ExchangeRate-API fails, look back up to seven calendar days for a dated UnionPay rate and show its actual `price_date`. UnionPay uses the transaction currency as the first currency and the settlement currency as the second. Its card reference rate excludes issuer fees. Weekend rates carry over from Friday. [UnionPay exchange rate query](https://www.unionpayintl.com/en/rate/)
 
 ## Mainland China and gold through AKShare
 

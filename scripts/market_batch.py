@@ -29,8 +29,9 @@ def collect(instruments, type_, since, until, *, include_news=False, include_yah
                          "news", since, until, limit=limit, use_cache=use_cache)
             result["crypto_collection"]["headlines"] = news["headlines"]
             result["crypto_collection"]["errors"].extend(news["errors"])
-    if reference_fx and type_ == "quote":
-        result["fx_collection"] = query("fx", reference_fx, type_, since, until, use_cache=use_cache)
+    if reference_fx and type_ in ("quote", "daily"):
+        pairs = sorted({"/".join(parse_fx_pair(item)) for item in reference_fx}) if type_ == "daily" else reference_fx
+        result["fx_collection"] = query("fx", pairs, type_, since, until, use_cache=use_cache)
     elif reference_fx:
         result["yahoo_collection"]["skipped_reference_fx"] = reference_fx
     return result

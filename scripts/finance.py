@@ -17,7 +17,7 @@ import finance_reports as reports
 import finance_sessions
 import market_batch
 from finance_store import FORMATS, MODES, connect, data_home, initialize, iso_date, language, object_keys, read_json, settings
-from market_query import query_window, symbols
+from market_query import parse_fx_pair, query_window, symbols
 
 
 def parser():
@@ -351,6 +351,7 @@ def run(args):
             collection = {}
             yahoo_collection = {}
             crypto_collection = {}
+            fx_collection = {}
             if command == "scheduled" and args.collect:
                 since, until = query_window(until=args.as_of, days=args.days)
                 instruments = symbols(args.instrument) if args.instrument else [row["instrument"] for row in portfolio.tracked(db)]
@@ -358,6 +359,7 @@ def run(args):
                 collection = batches["mainland_collection"]
                 yahoo_collection = batches["yahoo_collection"]
                 crypto_collection = batches.get("crypto_collection", {})
+                fx_collection = batches.get("fx_collection", {})
                 for batch in batches.values():
                     fetched = batch.pop("observations")
                     if fetched:
@@ -375,6 +377,7 @@ def run(args):
             if command == "portfolio":
                 return result
             selected = set(instruments) if args.collect else {item["instrument"] for item in portfolio.tracked(db)}
+            selected.update("/".join(pair) for item in tuple(selected) if (pair := parse_fx_pair(item)))
             if selected:
                 observations = [row for row in observations if row["instrument"] in selected]
             with connect(home, public=True) as public:
@@ -383,6 +386,7 @@ def run(args):
                     "portfolio": result, "public_reports": evidence,
                     **({"mainland_collection": collection, "yahoo_collection": yahoo_collection} if args.collect else {}),
                     **({"crypto_collection": crypto_collection} if crypto_collection else {}),
+                    **({"fx_collection": fx_collection} if fx_collection else {}),
                     "market_changes": market.session_changes(home, config["market_format"], args.as_of, observations)[:10] if observations else [],
                     "public_observations": observations[:20], "public_observation_count": len(observations)}
     raise ValueError("unsupported command")

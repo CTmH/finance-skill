@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote as escape_filename
 
 import finance_akshare
+import finance_unionpay
 import finance_yahoo
 from finance_yahoo import yahoo_client
 
@@ -83,6 +84,25 @@ def parse_fx_pair(symbol: str) -> tuple[str, str] | None:
 
 
 def fetch_fx(base: str, target: str, *, use_cache=True) -> Quote:
+    try:
+        return exchange_rate_api_quote(base, target, use_cache=use_cache)
+    except Exception as primary_error:
+        try:
+            fallback = finance_unionpay.recent_rate(base, target)
+        except Exception as secondary_error:
+            raise RuntimeError(f"ExchangeRate-API: {primary_error}; UnionPay: {secondary_error}") from secondary_error
+        if fallback is None:
+            raise
+        day, rate, url = fallback
+        return Quote(
+            symbol=f"{base}/{target}", kind="fx", price=float(rate), currency=target, asof_unix=None,
+            source=finance_unionpay.SOURCE,
+            extra={"base": base, "quote": target, "price_date": day, "price_type": "card_reference",
+                   "source_url": url},
+        )
+
+
+def exchange_rate_api_quote(base: str, target: str, *, use_cache: bool) -> Quote:
     # Rates for one base currency share a provider response and cache window.
     cache_key = f"fx_table_{base}"
     data = _cache_get(cache_key, DEFAULT_TTL_SECONDS_FX) if use_cache else None

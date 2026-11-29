@@ -27,7 +27,9 @@ def main() -> None:
     if not symbol:
         parser.error("symbol is required")
     pair = parse_fx_pair(symbol)
-    if args.save and (pair or finance_akshare.mainland(symbol)):
+    if args.save and pair:
+        parser.error("use market_batch.py with --type daily --save for historical FX")
+    if args.save and finance_akshare.mainland(symbol):
         parser.error("--save here is for Yahoo or crypto symbols; use market collect --save for mainland symbols")
     try:
         if args.save:

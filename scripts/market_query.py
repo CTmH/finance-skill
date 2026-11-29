@@ -10,6 +10,7 @@ from pathlib import Path
 
 import finance_akshare as ak
 import finance_crypto
+import finance_fx_history
 import finance_yahoo as yf
 from finance_market import FIELDS, archive_config, ingest
 from finance_quote import fetch_fx, fetch_quote, fetch_sina_quote, parse_fx_pair
@@ -83,7 +84,10 @@ def yahoo_news(client, instrument, since, until, limit):
 
 def records(provider, instrument, type_, since, until, client, limit, use_cache):
     if provider == "fx":
-        return [asdict(fetch_fx(*parse_fx_pair(instrument), use_cache=use_cache))]
+        pair = parse_fx_pair(instrument)
+        if type_ == "daily":
+            return finance_fx_history.historical(*pair, since, until)
+        return [asdict(fetch_fx(*pair, use_cache=use_cache))]
     if provider == "crypto":
         return finance_crypto.market_data(instrument, since, until)
     if provider == "akshare" and ak.sina_symbol(instrument) and not parse_fx_pair(instrument):
@@ -134,7 +138,7 @@ def query(provider, instruments, type_, since, until, *, limit=10, use_cache=Tru
             summary = {"instrument": instrument, "rows": len(collected)}
             if type_ == "daily":
                 summary["latest_session"] = collected[-1]["date"] if collected else None
-                if provider == "crypto":
+                if provider in ("crypto", "fx"):
                     summary["first_session"] = collected[0]["date"] if collected else None
             if type_ in ("daily", "quote") and collected:
                 summary["source"] = collected[-1]["source"]

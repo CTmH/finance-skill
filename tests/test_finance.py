@@ -149,6 +149,7 @@ class FinanceTest(unittest.TestCase):
         self.addCleanup(sys.path.remove, str(SCRIPT.parent))
         import finance
         import finance_crypto
+        import finance_fx_history as fx
         import finance_yahoo
         from yfinance.exceptions import YFRateLimitError
 
@@ -181,9 +182,11 @@ class FinanceTest(unittest.TestCase):
             ]}}
 
         def direct(*args):
+            rate = fx.observation("USD", "ZAR", DAY, "18", fx.ECB_CROSS_SOURCE, fx.ECB_URL)
             with patch.object(finance.cn_market, "client", return_value=ak):
                 with (patch.object(finance_yahoo, "daily_history", side_effect=yahoo_history),
-                      patch.object(finance_crypto, "get_json", side_effect=crypto_data)):
+                      patch.object(finance_crypto, "get_json", side_effect=crypto_data),
+                      patch.object(fx, "historical", return_value=[rate])):
                     return finance.run(finance.parser().parse_args(["--data-dir", str(self.home), *args]))
 
         look_up = direct("market", "collect", "--instrument", "SH:600000", "--until", DAY)
@@ -217,10 +220,11 @@ class FinanceTest(unittest.TestCase):
         self.assertEqual(brief["mainland_collection"]["errors"][0]["instrument"], "SH:510300")
         self.assertEqual(brief["mainland_collection"]["headlines"], [headline])
         self.assertEqual(brief["yahoo_collection"]["errors"][0]["instrument"], "AAPL")
-        self.assertEqual(brief["yahoo_collection"]["skipped_reference_fx"], ["USD/ZAR"])
+        self.assertEqual(brief["fx_collection"]["archive"]["received_unique"], 1)
         repeat = direct("scheduled", "--as-of", DAY, "--collect")
         self.assertEqual(repeat["public_observations"], brief["public_observations"])
-        self.assertEqual([item["instrument"] for item in repeat["public_observations"]], ["0700.HK", "BTC-USD", "SH:600000"])
+        self.assertEqual([item["instrument"] for item in repeat["public_observations"]],
+                         ["0700.HK", "BTC-USD", "SH:600000", "USD/ZAR"])
         self.assertEqual(repeat["public_observations"][0]["source"], "AKShare/stock_hk_hist_sina")
         self.assertEqual(repeat["public_observations"][1]["unit"], "coin")
         self.assertEqual(repeat["crypto_collection"]["results"][0]["source"], "Kraken Spot")
@@ -229,6 +233,68 @@ class FinanceTest(unittest.TestCase):
         self.assertEqual(overrides["mainland_collection"]["headlines"], [])
         self.assertEqual(overrides["yahoo_collection"]["results"], [])
         self.assertEqual([row["instrument"] for row in overrides["public_observations"]], ["SH:600000"])
+
+    def test_historical_fx_uses_dated_parity_and_same_day_ecb_legs(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import finance_fx_history as fx
+        import finance_market as market
+        import finance_unionpay as unionpay
+        from market_batch import collect
+
+        parity = Mock(content='''<table><tr><th>日期</th><th>港元</th></tr>
+        <tr><td>2026-11-27</td><td>85.580</td></tr></table>'''.encode())
+        ecb = Mock(status_code=200, content=b"""CURRENCY,CURRENCY_DENOM,TIME_PERIOD,OBS_VALUE
+CNY,EUR,2026-11-25,7.2
+CNY,EUR,2026-11-26,7.2
+HKD,EUR,2026-11-26,8
+CNY,EUR,2026-11-27,7
+HKD,EUR,2026-11-27,8
+""")
+        missing = Mock(status_code=404)
+        with patch("requests.get", side_effect=[parity, ecb, missing]) as requester:
+            batch = collect(["HKD-CNY", "HKD/CNY"], "daily", "2026-11-25", DAY)
+        rates = batch["fx_collection"]["observations"]
+        self.assertEqual([(row["date"], row["close"], row["source"]) for row in rates], [
+            ("2026-11-26", "0.9", fx.ECB_CROSS_SOURCE), (DAY, "0.8558", fx.CFETS_SOURCE),
+        ])
+        self.assertEqual(requester.call_args_list[0].kwargs["params"]["endDate"], DAY)
+        self.assertEqual(requester.call_args_list[1].args[0], fx.ECB_URL + "D.CNY+HKD.EUR.SP00.A")
+        self.assertEqual(requester.call_args_list[2].args[0], unionpay.DATA_URL + "20261125.json")
+        self.assertEqual(len(batch["fx_collection"]["results"]), 1)
+        self.run_finance("init", "--language", "en", "--confirm")
+        market.ingest(self.home, rates, "csv")
+        self.assertEqual(market.valuation(market.same_day(self.home, "csv", DAY), DAY, "CNY")["fx_to_base"],
+                         {"HKD": "0.8558"})
+        self.assertEqual(market.same_day(self.home, "csv", "2026-11-25"), [])
+
+    def test_unionpay_card_rate_is_a_dated_fx_fallback(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import finance_fx_history as fx
+        import finance_quote
+        import finance_unionpay as unionpay
+        from zoneinfo import ZoneInfo
+
+        response = Mock(status_code=200)
+        response.json.return_value = {"exchangeRateJson": [
+            {"transCur": "CNY", "baseCur": "HKD", "rateData": "1.17"},
+            {"transCur": "HKD", "baseCur": "CNY", "rateData": "0.854321"},
+        ]}
+        with (patch.object(fx, "cfets_hkd_cny", side_effect=TimeoutError),
+              patch.object(fx, "ecb_rates", return_value={}),
+              patch("requests.get", return_value=response) as transport):
+            row, = fx.historical("HKD", "CNY", DAY, DAY)
+        self.assertEqual(row["source"], unionpay.SOURCE)
+        self.assertEqual((row["date"], row["close"], row["currency"]), (DAY, "0.854321", "CNY"))
+        transport.assert_called_once()
+        with (patch.object(finance_quote, "exchange_rate_api_quote", side_effect=TimeoutError),
+              patch.object(unionpay, "datetime") as clock,
+              patch("requests.get", return_value=response) as transport):
+            clock.now.return_value = datetime(2026, 11, 29, tzinfo=ZoneInfo("Asia/Shanghai"))
+            quote = finance_quote.fetch_fx("HKD", "CNY", use_cache=False)
+        self.assertEqual((quote.price, quote.extra["price_date"], quote.asof_unix), (0.854321, DAY, None))
+        self.assertEqual(transport.call_args.args[0], unionpay.DATA_URL + "20261127.json")
 
     def test_sina_daily_and_quote_fallback(self):
         import pandas as pd
