@@ -1,6 +1,6 @@
 [project]
 name = "personal-finance-skill"
-version = "0.2.2"
+version = "0.2.3"
 license = "BSD-2-Clause"
 requires-python = ">=3.14"
 dependencies = ["filelock>=3.16"]

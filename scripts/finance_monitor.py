@@ -1,4 +1,4 @@
-"""Harness-neutral monitor scheduling, strategy evaluations and delivery state."""
+"""Due monitor tasks, scheduling inputs, strategy evaluations and delivery state."""
 
 import hashlib
 import json
@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS monitor_session_overrides (
 CREATE TABLE IF NOT EXISTS monitor_tasks (
     id TEXT PRIMARY KEY, data TEXT NOT NULL, result TEXT, attempted_at TEXT, finished_at TEXT
 );
+CREATE INDEX IF NOT EXISTS monitor_task_attempts ON monitor_tasks
+    (json_extract(data,'$.kind'), json_extract(data,'$.market'), attempted_at DESC)
+    WHERE attempted_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS monitor_research_clock (
+    id INTEGER PRIMARY KEY CHECK(id=1), started_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS instrument_strategies (
     instrument TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, language TEXT NOT NULL,
     enabled INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (instrument, revision)
@@ -44,6 +50,11 @@ CREATE TABLE IF NOT EXISTS monitor_alerts (
 DEFAULTS = {"interval_minutes": 15, "close_bar_minutes": 5, "research_hours": 6, "event_days": 30, "event_hours": 24,
             "max_age_minutes": 10, "daily_lookback": 20, "instruments": [], "topics": [],
             "crypto_alert_window": None, "venues": {}, "data_sources": {}}
+FX_CUTOVER = time(17)
+CLOSE_DELAY_MINUTES = 10
+SEGMENT_CLOSE_DELAY_MINUTES = 1
+ARCHIVE_RETRY_MINUTES = 30
+RESEARCH_MAX_HOURS = 24
 
 
 def dump(value):
@@ -222,7 +233,109 @@ def task_data(kind, market_code, day, instruments, session, slot, expires=None):
             "segments": [[left.isoformat(), right.isoformat()] for left, right in session["segments"]] if session else []}
 
 
+def latest_attempt(db, kind, at, *, place=None, since=None):
+    row = db.execute("""SELECT attempted_at FROM monitor_tasks
+                        WHERE json_extract(data,'$.kind')=? AND json_extract(data,'$.market') IS ?
+                          AND attempted_at IS NOT NULL AND attempted_at<=?
+                          AND (? IS NULL OR attempted_at>=?)
+                        ORDER BY attempted_at DESC LIMIT 1""",
+                     (kind, place, at.isoformat(), since, since)).fetchone()
+    return intraday.moment(row["attempted_at"]) if row else None
+
+
+def research_gaps(markets, since, until, overrides, venues):
+    """Find common quiet windows from the union of scheduled and uncovered hours."""
+    occupied = []
+    for place in markets.keys() - {"CRYPTO"}:
+        zone = sessions.zone_for(place, venues)
+        day = since.astimezone(zone).date()
+        final_day = until.astimezone(zone).date()
+        last_day = final_day + timedelta(days=7 if place == "SGE" or place in venues else 0)
+        while day <= last_day:
+            session = sessions.session(place, day, overrides, venues)
+            if session is not None and (session["segments"] or session["close"] is None):
+                occupied.extend(session["segments"])
+            elif day <= final_day:
+                left = datetime.combine(day, time.min, zone).astimezone(timezone.utc)
+                right = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(timezone.utc)
+                occupied.append((left, right))
+            day += timedelta(days=1)
+    cursor = since
+    for left, right in sorted(occupied):
+        if left >= until:
+            break
+        if left > cursor:
+            yield cursor, left
+        cursor = max(cursor, right)
+    if cursor < until:
+        yield cursor, until
+
+
+def research_schedule(db, settings, instruments, markets, active_segments, overrides, at):
+    enabled = bool(instruments or settings["topics"])
+    trading = bool(active_segments.keys() - {"CRYPTO"})
+    context = {"enabled": enabled, "paused_for_trading": trading, "last_attempted_at": None,
+               "last_finished_at": None, "max_interval_hours": RESEARCH_MAX_HOURS,
+               "deadline_at": None, "window": None, "due_reason": None}
+    if not enabled:
+        return context, None
+
+    latest = db.execute("""SELECT * FROM monitor_tasks
+                           WHERE json_extract(data,'$.kind')='research'
+                             AND json_extract(data,'$.market') IS NULL AND attempted_at<=?
+                           ORDER BY attempted_at DESC LIMIT 1""", (at.isoformat(),)).fetchone()
+    completed = db.execute("""SELECT max(finished_at) FROM monitor_tasks
+                              WHERE json_extract(data,'$.kind')='research' AND json_extract(data,'$.market') IS NULL
+                                AND attempted_at IS NOT NULL AND finished_at<=?""",
+                           (at.isoformat(),)).fetchone()[0]
+    attempted = latest["attempted_at"] if latest else None
+    anchor_value = completed
+    if anchor_value is None:
+        db.execute("INSERT OR IGNORE INTO monitor_research_clock VALUES (1, ?)", (attempted or at.isoformat(),))
+        anchor_value = db.execute("SELECT started_at FROM monitor_research_clock").fetchone()[0]
+    anchor = intraday.moment(anchor_value)
+    deadline = (anchor + timedelta(hours=RESEARCH_MAX_HOURS)).replace(second=0, microsecond=0)
+    pace = timedelta(hours=min(settings["research_hours"], RESEARCH_MAX_HOURS))
+    regular_due = intraday.moment(attempted) + pace if attempted else anchor
+    context.update(last_attempted_at=attempted, last_finished_at=completed, deadline_at=deadline.isoformat())
+
+    if at >= deadline:
+        context.update(paused_for_trading=False, due_reason="deadline")
+    else:
+        gaps = list(research_gaps(markets, at - pace, deadline + pace, overrides, settings["venues"]))
+        routine = [(max(left, regular_due), min(right, deadline)) for left, right in gaps
+                   if right - left >= pace and right > max(at, regular_due) and left < deadline and regular_due < deadline]
+        if routine:
+            left, right = routine[0]
+            reason = "routine"
+        else:
+            available = [(max(left, anchor), min(right, deadline)) for left, right in gaps
+                         if right > at and left < deadline and (not completed or left > anchor)]
+            left, right = max(available, key=lambda gap: gap[1] - gap[0], default=(None, None))
+            reason = "longest_gap"
+            if left is None:
+                left, right = deadline - timedelta(minutes=settings["interval_minutes"]), deadline
+                reason = "deadline"
+        context["window"] = {"start_at": left.isoformat(), "end_at": right.isoformat(), "reason": reason}
+        if left <= at < right and (not trading or reason == "deadline"):
+            context.update(paused_for_trading=False, due_reason=reason)
+
+    if not context["due_reason"]:
+        return context, None
+    if latest and not latest["finished_at"]:
+        unfinished = json.loads(latest["data"])
+        if unfinished["instruments"] == instruments and (
+            not unfinished["expires_at"] or at < intraday.moment(unfinished["expires_at"])
+        ):
+            return context, unfinished
+    task = task_data("research", None, at.date().isoformat(), instruments, None, at)
+    task.update(id=key("research", attempted, settings["research_hours"], instruments, settings["topics"]),
+                research_anchor=attempted)
+    return context, task
+
+
 def tick(db, home, settings, at):
+    at = at.astimezone(timezone.utc)
     instruments = active_instruments(db, settings)
     grouped, issues, fx_pairs = {}, [], []
     for instrument in instruments:
@@ -235,25 +348,21 @@ def tick(db, home, settings, at):
         else:
             issues.append({"instrument": instrument, "status": "unsupported_market"})
     overrides = calendar_overrides(db)
-    due, wakes = [], []
+    due, active_segments = [], {}
+    records = public_events(home)
+    db.execute("BEGIN IMMEDIATE")
     if fx_pairs:
-        utc = at.astimezone(timezone.utc)
-        slot = datetime.combine(utc.date(), time(17), timezone.utc)
-        if utc < slot:
+        slot = datetime.combine(at.date(), FX_CUTOVER, timezone.utc)
+        if at < slot:
             slot -= timedelta(days=1)
         while slot.weekday() >= 5:
             slot -= timedelta(days=1)
         due.append(task_data("fx_daily", "FX", slot.date().isoformat(), fx_pairs, None, slot))
-        next_slot = slot + timedelta(days=1)
-        while next_slot.weekday() >= 5:
-            next_slot += timedelta(days=1)
-        wakes.append(next_slot)
     step = timedelta(minutes=settings["interval_minutes"])
     venues = settings["venues"]
     for place, selected in sorted(grouped.items()):
         zone = sessions.zone_for(place, venues)
         day = at.astimezone(zone).date()
-        wakes.extend(session_wakes(place, day, overrides, step, at, venues))
         today = sessions.session(place, day, overrides, venues)
         if today is None:
             issues.append({"market": place, "date": day.isoformat(), "status": "calendar_missing"})
@@ -264,13 +373,20 @@ def tick(db, home, settings, at):
                 continue
             for index, (left, right) in enumerate(active["segments"]):
                 if left <= at < right:
-                    slot = left + ((at - left) // step) * step
-                    due.append(task_data("intraday", place, trading_day.isoformat(), selected, active, slot, min(right, slot + step)))
+                    last = latest_attempt(db, "intraday", at, place=place,
+                                          since=left.astimezone(timezone.utc).isoformat())
+                    active_segments[place] = {"trading_day": trading_day.isoformat(), "start_at": left.isoformat(),
+                                              "end_at": right.isoformat(),
+                                              "last_attempted_at": last.isoformat() if last else None}
+                    if at >= (last or left) + step:
+                        slot = left + ((at - left) // step) * step
+                        due.append(task_data("intraday", place, trading_day.isoformat(), selected, active, slot,
+                                             min(right, slot + step)))
                 following = active["segments"][index + 1][0] if index + 1 < len(active["segments"]) else None
                 if day_break(left, following, trading_day, zone) and right <= at < following:
                     due.append(task_data("break", place, trading_day.isoformat(), selected, active, right, following))
                 elif following and not day_break(left, following, trading_day, zone):
-                    snapshot_at = right + timedelta(minutes=1)
+                    snapshot_at = right + timedelta(minutes=SEGMENT_CLOSE_DELAY_MINUTES)
                     if snapshot_at <= at < following:
                         due.append(task_data("segment_close", place, trading_day.isoformat(), selected,
                                              {**active, "segments": [(left, right)]}, snapshot_at, following))
@@ -278,74 +394,72 @@ def tick(db, home, settings, at):
         for offset in range(8):
             recent = day - timedelta(days=offset)
             past = sessions.session(place, recent, overrides, venues)
-            if past and past["close"] and past["close"] + timedelta(minutes=10) <= at:
-                due.append(task_data("close", place, recent.isoformat(), selected, past, past["close"] + timedelta(minutes=10)))
+            if past and past["close"] and (closing := past["close"] + timedelta(minutes=CLOSE_DELAY_MINUTES)) <= at:
+                due.append(task_data("close", place, recent.isoformat(), selected, past, closing))
                 break
-    if instruments:
-        width = settings["research_hours"] * 3600
-        slot = datetime.fromtimestamp(int(at.timestamp()) // width * width, timezone.utc)
-        wakes.append(slot + timedelta(seconds=width))
-        due.append(task_data("research", None, slot.date().isoformat(), instruments, None, slot,
-                             slot + timedelta(seconds=width)))
+    research, research_task = research_schedule(db, settings, instruments, grouped, active_segments, overrides, at)
+    if research_task:
+        due.append(research_task)
 
-    records = public_events(home)
-    db.execute("BEGIN IMMEDIATE")
     event_alerts(db, records, instruments, settings, at)
-    if instruments:
-        lead = timedelta(hours=settings["event_hours"])
-        for event in records:
-            if (event["importance"] == "high" and event["verified_at"]
-                    and event["status"] in ("tentative", "confirmed", "rescheduled")
-                    and events.relevant(event, instruments, settings["topics"])):
-                start, _ = events.bounds(event)
-                if start and start - lead > at:
-                    wakes.append(start - lead)
-    tasks = []
+    tasks, task_state = [], []
     for task in due:
         row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task["id"],)).fetchone()
         if not row:
             db.execute("INSERT INTO monitor_tasks(id,data) VALUES (?,?)", (task["id"], dump(task)))
         else:
             task = json.loads(row["data"])
-            if row["finished_at"]:
-                continue
         attempted = row["attempted_at"] if row else None
-        ready = retry_ready(attempted, task, at)
-        if task["kind"] in ("close", "fx_daily"):
-            anchor = at if ready else intraday.moment(attempted)
-            wakes.append(anchor + timedelta(minutes=30))
-        if not ready:
-            continue
-        tasks.append(task)
-    next_wake = min((wake for wake in wakes if wake > at), default=None)
+        finished = row["finished_at"] if row else None
+        if task["kind"] in ("close", "fx_daily", "research"):
+            task_state.append({**{field: task[field] for field in
+                                 ("id", "kind", "market", "session_date", "due_at", "expires_at")},
+                               "attempted_at": attempted, "finished_at": finished})
+        if not finished and retry_ready(attempted, task, at):
+            tasks.append(task)
+    upcoming = []
+    if instruments or settings["topics"]:
+        upcoming = [event for event in task_events(records, {"instruments": instruments}, settings, at)
+                    if event["importance"] == "high" and event["verified_at"]]
+    enabled_strategies = [instrument for selected in grouped.values() for instrument in selected
+                          if (current := strategy(db, instrument)) and current["enabled"]]
+    context = {"as_of": at.isoformat(),
+               "interval_minutes": settings["interval_minutes"], "research_hours": settings["research_hours"],
+               "event_hours": settings["event_hours"], "close_delay_minutes": CLOSE_DELAY_MINUTES,
+               "segment_close_delay_minutes": SEGMENT_CLOSE_DELAY_MINUTES,
+               "archive_retry_minutes": ARCHIVE_RETRY_MINUTES, "crypto_alert_window": settings["crypto_alert_window"],
+               "research": research,
+               "topics": settings["topics"], "enabled_strategies": enabled_strategies, "task_state": task_state,
+               "markets": [{**market_schedule(place, selected, at, overrides, venues),
+                            "active_segment": active_segments.get(place)}
+                           for place, selected in sorted(grouped.items())],
+               "fx": {"instruments": fx_pairs, "weekday_cutover_utc": FX_CUTOVER.isoformat()} if fx_pairs else None,
+               "upcoming_events": upcoming}
     return {"tasks": tasks, "issues": issues, "pending_alerts": pending(db, at, records, instruments),
             "pending_evaluations": pending_evaluations(db, instruments, at),
-            "next_wake_at": next_wake.astimezone(timezone.utc).isoformat() if next_wake else None}
+            "schedule_context": context}
 
 
-def session_wakes(market_code, today, overrides, step, at, venues=None):
-    zone = sessions.zone_for(market_code, venues)
+def market_schedule(place, instruments, at, overrides, venues):
+    zone = sessions.zone_for(place, venues)
+    today = at.astimezone(zone).date()
+    calendar = []
     for offset in range(8):
         trading_day = today + timedelta(days=offset)
-        session = sessions.session(market_code, trading_day, overrides, venues)
-        if not session or not session["close"]:
-            continue
-        closing = session["close"] + timedelta(minutes=10)
-        if closing > at:
-            yield closing
-        for index, (left, right) in enumerate(session["segments"]):
-            slot = left if at < left else left + ((at - left) // step + 1) * step
-            if slot < right:
-                yield slot
-            following = session["segments"][index + 1][0] if index + 1 < len(session["segments"]) else None
-            if day_break(left, following, trading_day, zone) and right > at:
-                yield right
-            elif following and not day_break(left, following, trading_day, zone):
-                snapshot_at = right + timedelta(minutes=1)
-                if at < snapshot_at < following:
-                    yield snapshot_at
-        if offset:
-            break
+        session = sessions.session(place, trading_day, overrides, venues)
+        day = {"trading_day": trading_day.isoformat(), "status": "calendar_missing"}
+        if session is not None:
+            close = session["close"]
+            day.update(status="trading_day" if close else "closed", source=session["source"],
+                       verified_at=overrides.get((place, trading_day.isoformat()), {}).get("verified_at"),
+                       close=close.isoformat() if close else None,
+                       segments=[[left.isoformat(), right.isoformat()] for left, right in session["segments"]])
+        calendar.append(day)
+    sources = sessions.OFFICIAL_CALENDAR_SOURCES.get(place)
+    if place in venues:
+        sources = [venues[place]["calendar_source"]]
+    return {"market": place, "timezone": zone.key, "instruments": instruments, "calendar": calendar,
+            "official_calendar_sources": sources or []}
 
 
 def day_break(left, following, trading_day, zone):
@@ -372,7 +486,7 @@ def source_key(row):
 
 
 def retry_ready(attempted, task, at):
-    minutes = 30 if task["kind"] in ("close", "fx_daily") else 5
+    minutes = ARCHIVE_RETRY_MINUTES if task["kind"] in ("close", "fx_daily") else 5
     return attempted is None or at - intraday.moment(attempted) >= timedelta(minutes=minutes)
 
 
@@ -529,9 +643,16 @@ def collect_task(db, home, storage, settings, task_id, at):
             return {**task, "status": "expired"}
         if not set(task["instruments"]) <= set(active_instruments(db, settings)):
             raise ValueError("task selection changed; run monitor tick again")
-        if previous and not retry_ready(row["attempted_at"], task, at):
+        if previous and (task["kind"] == "research" or not retry_ready(row["attempted_at"], task, at)):
             return {**task, **previous, "reused": True}
         if task["kind"] == "research":
+            last = latest_attempt(db, "research", at)
+            if "research_anchor" in task:
+                superseded = task["research_anchor"] != (last.isoformat() if last else None)
+            else:
+                superseded = last and at - last < timedelta(hours=settings["research_hours"])
+            if superseded:
+                return {**task, "status": "superseded"}
             result = run_research(db, home, settings, task, at)
         elif task["kind"] == "fx_daily":
             result = collect_daily_fx(home, storage["market_format"], task)
