@@ -51,6 +51,28 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(closed["US"], "2026-11-27")
         self.assertEqual(later["issues"], [])
 
+    def test_tracked_fx_schedules_daily_archive_and_retries_missing_rates(self):
+        with connect(self.home) as db:
+            monitor.portfolio.track(db, "HKD/CNY", "watchlist")
+        at = utc("2026-11-29T18:00")
+        state = self.jobs(at)
+        self.assertEqual(state["issues"], [])
+        job, = [item for item in state["tasks"] if item["market"] == "FX"]
+        self.assertEqual((job["kind"], job["session_date"]), ("fx_daily", "2026-11-27"))
+        rate = monitor.market.market_row({
+            "instrument": "HKD/CNY", "market": "FX", "date": job["session_date"], "currency": "CNY",
+            "basis": "reference", "unit": "quote_per_base", "source": "Fixture", "close": "0.8558",
+        })
+        for minutes, rows in ((0, []), (31, [rate])):
+            batch = {"fx_collection": {"observations": rows, "results": [], "errors": []}}
+            with patch.object(monitor.market_batch, "collect", return_value=batch) as collect, connect(self.home) as db:
+                result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), job["id"],
+                                              at + timedelta(minutes=minutes))
+            collect.assert_called_once_with(["HKD/CNY"], "daily", "2026-11-27", "2026-11-27")
+            self.assertEqual(result["status"], "collected" if rows else "partial")
+        self.assertEqual(monitor.market.same_day(self.home, "csv", job["session_date"]), [rate])
+        self.assertFalse(any(item["kind"] == "fx_daily" for item in self.jobs(at + timedelta(hours=1))["tasks"]))
+
     def test_research_exposes_calendar_checks_even_when_feeds_fail(self):
         self.select(["SH:600000", "AAPL", "BTC-USDT"])
         at = utc("2026-12-30T18:00")

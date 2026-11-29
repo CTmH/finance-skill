@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from filelock import FileLock
@@ -13,6 +13,7 @@ import finance_market as market
 import finance_portfolio as portfolio
 import finance_sessions as sessions
 import market_batch
+from finance_quote import parse_fx_pair
 from finance_store import connect, decimal, language, object_keys
 
 SCHEMA = """
@@ -207,8 +208,11 @@ def task_data(kind, market_code, day, instruments, session, slot, expires=None):
 
 def tick(db, home, settings, at):
     instruments = active_instruments(db, settings)
-    grouped, issues = {}, []
+    grouped, issues, fx_pairs = {}, [], []
     for instrument in instruments:
+        if parse_fx_pair(instrument):
+            fx_pairs.append(instrument)
+            continue
         place = sessions.market_for(instrument)
         if place:
             grouped.setdefault(place, []).append(instrument)
@@ -216,6 +220,14 @@ def tick(db, home, settings, at):
             issues.append({"instrument": instrument, "status": "unsupported_market"})
     overrides = calendar_overrides(db)
     due = []
+    if fx_pairs:
+        utc = at.astimezone(timezone.utc)
+        slot = datetime.combine(utc.date(), time(17), timezone.utc)
+        if utc < slot:
+            slot -= timedelta(days=1)
+        while slot.weekday() >= 5:
+            slot -= timedelta(days=1)
+        due.append(task_data("fx_daily", "FX", slot.date().isoformat(), fx_pairs, None, slot))
     step = timedelta(minutes=settings["interval_minutes"])
     for place, selected in sorted(grouped.items()):
         day = at.astimezone(ZoneInfo(sessions.ZONES[place])).date()
@@ -278,7 +290,7 @@ def source_key(row):
 
 
 def retry_ready(attempted, task, at):
-    minutes = 30 if task["kind"] == "close" else 5
+    minutes = 30 if task["kind"] in ("close", "fx_daily") else 5
     return attempted is None or at - intraday.moment(attempted) >= timedelta(minutes=minutes)
 
 
@@ -430,14 +442,31 @@ def collect_task(db, home, storage, settings, task_id, at):
             return {**task, **previous, "reused": True}
         if task["kind"] == "research":
             result = run_research(db, home, settings, task, at)
+        elif task["kind"] == "fx_daily":
+            result = collect_daily_fx(home, storage["market_format"], task)
         else:
             result = collect_prices(db, home, storage, settings, task, at)
-        # Only intraday work has no research completion step.
-        finished = at.isoformat() if task["kind"] == "intraday" else None
+        finished = at.isoformat() if task["kind"] in ("intraday", "fx_daily") and result["status"] == "collected" else None
         db.execute("UPDATE monitor_tasks SET attempted_at=?, result=?, finished_at=? WHERE id=?",
                    (at.isoformat(), dump(result), finished, task_id))
         db.commit()
         return {**task, **result}
+
+
+def collect_daily_fx(home, file_format, task):
+    day = task["session_date"]
+    pairs = {"/".join(parse_fx_pair(item)) for item in task["instruments"]}
+    saved = {row["instrument"] for row in market.same_day(home, file_format, day)
+             if row["instrument"] in pairs and row["basis"] == "reference" and row["unit"] == "quote_per_base"
+             and row["currency"] == row["instrument"].split("/")[1] and decimal(row["close"]) > 0}
+    missing = pairs - saved
+    result = (market_batch.collect(sorted(missing), "daily", day, day)["fx_collection"]
+              if missing else {"results": [], "errors": [], "observations": []})
+    rows = [row for row in result["observations"] if row["date"] == day and row["instrument"] in missing]
+    if rows:
+        result["archive"] = market.ingest(home, rows, file_format)
+    missing -= {row["instrument"] for row in rows}
+    return {"status": "partial" if missing else "collected", "fx_collection": result, "daily_missing": sorted(missing)}
 
 
 def run_research(db, home, settings, task, at):
@@ -609,7 +638,7 @@ def finish_task(db, task_id, raw, at):
 
     db.execute("BEGIN IMMEDIATE")
     row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task_id,)).fetchone()
-    if not row or not row["result"] or json.loads(row["data"])["kind"] == "intraday":
+    if not row or not row["result"] or json.loads(row["data"])["kind"] in ("intraday", "fx_daily"):
         raise ValueError("collect the research or session task before finishing it")
     task, result = json.loads(row["data"]), json.loads(row["result"])
     prior = result.get("brief")
