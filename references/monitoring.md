@@ -1,0 +1,88 @@
+# Session monitoring and event research
+
+Set the same confirmed finance data directory for every call. Run commands in the Skill directory with `uv run --locked --extra market python scripts/finance.py`. Add `--extra tables` for XLSX or Parquet. The examples abbreviate this command as `finance.py`.
+
+## Configure the monitored instruments
+
+`monitor config` shows the configuration. By default, monitoring follows the stored watchlist and holding tickers. Preview updates with `monitor configure --input -`, then repeat with `--confirm` after the user approves. Only provide settings to change.
+
+```json
+{
+  "instruments": ["SH:600000", "0700.HK", "AAPL", "BTC-USD"],
+  "interval_minutes": 15,
+  "close_bar_minutes": 5,
+  "research_hours": 6,
+  "max_age_minutes": 10,
+  "daily_lookback": 20,
+  "event_days": 30,
+  "event_hours": 24,
+  "topics": ["semiconductors", "federal_reserve"],
+  "crypto_alert_window": {"timezone": "Europe/Moscow", "start": "08:00", "end": "23:00"}
+}
+```
+
+The numbers above are the defaults. Set `close_bar_minutes` to a multiple of 5 from 5 through 1440. This controls the OHLCV bars in the close workflow. Use `interval_minutes` to change the intraday polling frequency. Previewing, saving, or viewing a close interval over 60 minutes returns a warning because the workflow already archives a separate daily bar. An empty instrument list follows tracked symbols. A null crypto alert window permits all hours. The window accepts an IANA timezone and can cross midnight.
+
+Set one natural-language strategy per instrument with `strategy set AAPL --input -`. Example input is `{"body":"Request a review if the latest completed closing price has crossed above my specified level and the prior complete bar closed below it. Use compatible regular-session bars. If the level is not defined or evidence is missing, wait.","language":"en"}`. Use the user's actual conditions and language. Preview first, then repeat with `--confirm`. Read the current version with `strategy show AAPL`, add `--history` for revisions, or use `strategy disable AAPL --confirm` after user approval.
+
+## Run the scheduled work
+
+Configure the Harness to call `monitor tick` at least as often as the configured market interval. A five-minute scheduler cadence can notice session boundaries while the Skill polls prices on its own 15-minute slots by default. Run distinct tasks as they become due. This can run alongside the existing `scheduled --collect` command if the user wants the original daily workflow.
+
+1. Run `monitor tick`. Use its `tasks`, `issues`, `pending_evaluations` and `pending_alerts`. Call `monitor collect --task ID` for each due task. An intraday task samples completed bars. Lunch tasks cover the morning session up to the break. Close tasks become due ten minutes after the final close. Research tasks can run independently while other markets are open, including when crypto is open around the clock.
+2. Evaluate packets only when the observation has `strategy_status: evaluate` or the packet is in `pending_evaluations`. Review the current and historical evidence against the user's strategy. Submit `monitor decide --evaluation ID --input -` with `{"status":"met|not_met|insufficient_evidence","reason":"Explain the condition and the evidence","evidence":[]}`, using one status. Reference completed bars by the supplied `end_at` strings and daily data by their `date`. A `met` decision requires both the current bar and historical evidence. Use `insufficient_evidence` for unclear rules, unavailable inputs, questionable timestamps or uncovered history. A continued match is quiet until a later observation establishes that the conditions cleared. Keep strategy text and personalized assessments local. Never include either in external data queries.
+3. For a lunch, close or research task, use the returned source list and headlines to collect relevant public evidence. Read `upcoming` and the archive coverage before rendering the brief. A lunch brief covers the morning price and turnover, relevant reports and afternoon events. A close brief covers the session, recorded strategy matches, price, volume, events and missing data. Prefer the source's final daily close when late auctions are outside the minute-bar session. A research brief highlights new material developments and upcoming events. Ingest public evidence through `report ingest` or `event ingest`. Finish with `monitor finish --task ID --input -`, passing `summary`, `coverage` and optionally `language` and `report_ids`. Record each checked source with a source label, a status of `checked`, `unavailable` or `not_checked`, and optional `detail`. For a research task with no change, pass `"changed":false` and an empty summary. An incomplete close task can be retried after 30 minutes. A partial brief may be followed by one complete brief.
+4. Use `monitor alerts` to read the delivery queue. Send authorized notifications through the configured private destination using the returned ID as the delivery deduplication key, then call `monitor ack --id ID` after successful delivery. Review the source and timestamp before acting on any trade review. A failed delivery can be retried by its original ID. The Skill does not connect to a trading account.
+
+Reusable scheduler prompt:
+
+> Run the finance Skill's monitor workflow for the confirmed data directory. Process due tasks and retry pending strategy evaluations using only compatible, current evidence. On every research run, verify the next trading day for each monitored exchange and recheck important upcoming meetings and releases on primary sources, including when the calendar feeds succeed. Record any uncertainty or differences, update verified calendar and event records within my approved scope, and save the brief in my configured language. Send pending trade reviews, event notices and briefs only to my configured private destination and acknowledge each successful delivery. Leave orders to me.
+
+## Verify the next trading day and major events
+
+Use the research task's `calendar_review` and `event_review` on every off-hours research run. Treat the next trading date as the next trading day after `after_date` in the exchange's timezone. A `local_candidate` comes from the local calendar and still needs checking. When the result is `needs_verification`, start with the first uncovered date and consult the official calendar and recent exchange notices. Check both the reopening date and any shortened trading hours. Crypto is marked `continuous`.
+
+Use the Harness search or browser to open the exchange notice or event organizer's page. Search by exchange and the year of the date being checked if an archived notice has expired. Check important central bank meetings, policy meetings, elections and earnings within the indicated review window, including when calendar feeds report success. If the automated feed fails, verify the primary page directly. Record source URLs, verified dates and gaps in `monitor finish` coverage. Include the next trading day and nearest relevant events in any delivered research brief. Where the evidence is unavailable or conflicts, report the date as pending.
+
+For a verified exchange change, import the affected dates with `monitor calendar-import --input -`. Supply the official `source` and optional offset-aware `verified_at`. Include verified closed dates before the next open day whenever the local calendar has a gap. Use `--confirm` only within the user's approved calendar-update scope. For SGE daily-only entries, use an empty `segments` array with `final_close` for a trading day. For an event update, use `event ingest` with the same occurrence ID. Run `monitor tick` again if the verified event change should be evaluated for an immediate notice.
+
+## Exchange calendars and prices
+
+Built-in regular-session holiday coverage is A shares for 2026, Hong Kong for 2026–2027, and US equities for 2026–2028. Outside coverage, add verified daily overrides with `monitor calendar-import --input - --confirm` after reviewing the preview. Use `{"market":"US","date":"2029-07-03","segments":[["09:30","13:00"]],"source":"https://www.nyse.com/trade/hours-calendars"}` as a format example only. An empty `segments` array declares a closed day. An optional `final_close` handles a closing auction beyond the last regular bar. Check the exchange before filling uncovered dates. New York uses its exchange timezone across daylight-saving changes. Crypto archives are keyed by UTC date. Shanghai Gold Exchange monitoring collects daily prices only. [SSE holidays](https://www.sse.com.cn/disclosure/dealinstruc/closed/) · [HKEX trading hours](https://www.hkex.com.hk/en/Services/Trading-hours-and-Severe-Weather-Arrangements/Trading-Hours/Securities-Market?sc_lang=en) · [NYSE hours and calendar](https://www.nyse.com/trade/hours-calendars)
+
+Minutes are stored apart from daily valuation data in the configured format. Read them with `monitor bars --instrument AAPL --date YYYY-MM-DD`. The collector starts with five-minute OHLCV from AKShare for supported mainland and Hong Kong securities, yfinance for US equities, or an exchange spot provider for crypto. When five-minute coverage is incomplete at close, it also tries 15- and 30-minute bars. The close workflow aggregates compatible, complete bars to the configured interval within each trading segment. If another interval provides better coverage, the result shows the requested interval and the interval used. Original bars remain in the archive. Source and interval remain part of archive identity. A bar-end price is dated to its completed interval. Missing bars have an unknown cause unless verified evidence provides a cause, such as a confirmed halt. Explicit zero volume is recorded separately. Sina daily and CoinGecko reference observations remain eligible for daily or research context. For verified fallback minute data, call `monitor ingest-bars --input -` with an array of records. Each needs `instrument`, `date`, `start_at`, `end_at`, integer `interval_minutes`, `currency`, `source`, `source_url`, and `open`, `high`, `low`, `close`. Optional fields are `volume`, `volume_unit`, `turnover` and `trade_count`. Read the same task again once its retry interval permits to include imported rows. [Market adapters](../providers.md)
+
+## Public event research and interoperability
+
+The research task imports Fed and ECB meeting dates and checks the BLS calendar for CPI and employment releases. It also returns public search starting points. A failed source is marked unavailable and can be checked through the Harness. Use the available search, browser, or authorized data-tool hook for other sources. Check the Fed, ECB and PBoC for central bank announcements, IFES and local election authorities for elections, and official government or Xinhua notices for major Chinese policy meetings. Check issuer investor relations and exchange notices for future earnings dates. Use CNINFO appointments for A shares, HKEXnews board-meeting notices for Hong Kong, and SEC filings to verify US disclosures after their release. Search the watched companies and industries for relevant news, public analysis from outlets such as Bloomberg and public research from investment banks. Use accessible or authorized materials, and archive only permitted data and text. Preserve the original language for quoted material and label uncertainty. The external-tool interchange is `report ingest --input -` and `event ingest --input -`. [Report format](workflows.md#import-and-retrieve-public-evidence) · [BLS calendar](https://www.bls.gov/schedule/news_release/cpi.htm) · [IFES Election Guide](https://electionguide.org/elections/type/upcoming/) · [CNINFO appointments](https://www.cninfo.com.cn/new/commonUrl?url=data%2Fyuyuepilu)
+
+### News sources
+
+| Need | Start with |
+|---|---|
+| Recent headlines for selected tickers | `market_batch.py --type news`, using AKShare for supported mainland stocks and Yahoo for its tickers. Use these results to discover stories, then open the publisher or issuer page. [Provider usage](../providers.md#provider-scripts-and-mixed-batches) |
+| Cross-market developments | Check Reuters and Bloomberg for global stories, and CLS and Xinhua Finance for China. [Reuters](https://www.reuters.com/markets/) · [Bloomberg](https://www.bloomberg.com/markets) · [CLS](https://www.cls.cn/) · [Xinhua Finance](https://www.news.cn/fortune/) |
+| Industry and research context | Select sources for the actual industry, such as EIA for energy. Use public research from banks or content accessible through the user's authorized tools. [EIA](https://www.eia.gov/petroleum/) · [Goldman Sachs Insights](https://www.goldmansachs.com/insights) · [J.P. Morgan Global Research](https://www.jpmorgan.com/insights/global-research) |
+
+Use the Harness search or an authorized news tool when the ticker feeds miss relevant coverage. If several outlets carry the same story, retain the original publication link and add distinct primary evidence when available. For access-restricted material, record only the accessible title, timestamp and link unless the configured tool grants access to the report.
+
+Event ingestion accepts one object or an array. Keep the same ID across a preliminary date, confirmation, rescheduling, cancellation, or release. Use a stable upstream ID or a normalized occurrence identifier, such as issuer plus fiscal period for earnings. Set `verified_at` only after checking the cited primary source. Merge differing sources under the same event when they refer to the same occurrence. The example below illustrates a date-only announcement.
+
+```json
+{
+  "id": "example-issuer:fy2026-q4",
+  "kind": "earnings",
+  "title": "Fourth-quarter results",
+  "status": "tentative",
+  "precision": "date",
+  "timezone": "America/New_York",
+  "starts_at": "2027-02-16",
+  "instruments": ["EXMPL"],
+  "topics": ["earnings"],
+  "importance": "high",
+  "source_language": "en",
+  "source_urls": ["https://example.com/issuer/investor-relations"]
+}
+```
+
+For exact times use `datetime` and an ISO timestamp with an offset matching `timezone`. For a date range supply both `starts_at` and `ends_at` as dates. For an unannounced date use `unknown` and omit the date fields. Use `trading_halt` with the affected instrument, exact start, and official notice. Update that same record with the verified end time when the halt is lifted. Use `event list --days 30` for upcoming records and `event list --id EVENT_ID --history` for revisions. Filter by `--instrument`, `--topic`, `--kind` or `--status`. Major verified events can generate reminders independently of trade reviews. The brief should distinguish verified dates, tentative dates and changes.

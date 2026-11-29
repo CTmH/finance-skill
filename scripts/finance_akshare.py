@@ -1,7 +1,7 @@
-"""Fetch and normalize mainland daily prices and equity headlines from AKShare."""
+"""Fetch mainland prices and headlines, and US and Hong Kong daily bars from Sina."""
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from finance_market import market_row
@@ -56,6 +56,48 @@ def window(since=None, until=None):
 
 def rows(frame):
     return frame.astype(object).where(frame.notna(), None).to_dict("records")
+
+
+def sina_symbol(instrument):
+    hong_kong = re.fullmatch(r"([0-9]{1,4}|0[0-9]{4})\.HK", instrument)
+    if hong_kong:
+        return "HK", hong_kong[1].zfill(5)
+    if re.fullmatch(r"[A-Z]{1,6}", instrument):
+        return "US", instrument
+    return None
+
+
+def sina_daily(ak, instrument, since=None, until=None, *, now=None):
+    symbol = sina_symbol(instrument)
+    if symbol is None:
+        raise ValueError("use a plain US ticker such as AAPL or an HKD ticker such as 0700.HK")
+    market, code = symbol
+    if market == "HK":
+        endpoint, currency, zone, close_time = "stock_hk_hist_sina", "HKD", "Asia/Hong_Kong", time(16, 10)
+    else:
+        endpoint, currency, zone, close_time = "stock_us_hist_sina", "USD", "America/New_York", time(16)
+    zone = ZoneInfo(zone)
+    local = datetime.now(zone) if now is None else now.astimezone(zone)
+    last_closed = local.date()
+    if local.time() < close_time:
+        last_closed -= timedelta(days=1)
+    end = min(until, last_closed.isoformat()) if until else last_closed.isoformat()
+    start = since or (last_closed - timedelta(days=10)).isoformat()
+    if start > end:
+        return []
+
+    frame = getattr(ak, endpoint)(symbol=code, period="daily", adjust="")
+    records = {}
+    for row in rows(frame):
+        session = iso_date(str(row["date"]).split("T")[0].split(" ")[0])
+        if start <= session <= end and row.get("close") is not None:
+            records[session] = market_row({
+                **{key: row.get(key) for key in PRICE_COLUMNS},
+                "instrument": instrument, "market": market, "date": session, "currency": currency,
+                "unit": "share", "basis": "raw", "source": f"AKShare/{endpoint}",
+                "volume": row.get("volume"),
+            })
+    return [records[session] for session in sorted(records)]
 
 
 def daily(ak, instrument, since, until):

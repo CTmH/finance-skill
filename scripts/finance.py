@@ -4,15 +4,19 @@
 import argparse
 import json
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import finance_akshare as cn_market
+import finance_events
+import finance_intraday
 import finance_market as market
+import finance_monitor as monitor
 import finance_portfolio as portfolio
 import finance_reports as reports
+import finance_sessions
 import market_batch
-from finance_store import FORMATS, MODES, connect, data_home, initialize, language, object_keys, read_json, settings
+from finance_store import FORMATS, MODES, connect, data_home, initialize, iso_date, language, object_keys, read_json, settings
 from market_query import query_window, symbols
 
 
@@ -95,7 +99,117 @@ def parser():
     alias.add_argument("value")
     for sub in (ingest, search, get, alias):
         sub.add_argument("--private", action="store_true")
+
+    add_monitor_commands(commands)
     return main
+
+
+def add_monitor_commands(commands):
+    jobs = commands.add_parser("monitor").add_subparsers(dest="action", required=True)
+    jobs.add_parser("tick")
+    jobs.add_parser("config")
+    for name in ("configure", "calendar-import"):
+        job = jobs.add_parser(name)
+        job.add_argument("--input", required=True)
+        job.add_argument("--confirm", action="store_true")
+    for name in ("collect", "finish"):
+        job = jobs.add_parser(name)
+        job.add_argument("--task", required=True)
+        if name == "finish":
+            job.add_argument("--input", required=True)
+    bars = jobs.add_parser("bars")
+    bars.add_argument("--instrument", required=True)
+    bars.add_argument("--date", required=True)
+    jobs.add_parser("ingest-bars").add_argument("--input", required=True)
+    decision = jobs.add_parser("decide")
+    decision.add_argument("--evaluation", required=True)
+    decision.add_argument("--input", required=True)
+    jobs.add_parser("alerts")
+    jobs.add_parser("ack").add_argument("--id", required=True)
+
+    strategies = commands.add_parser("strategy").add_subparsers(dest="action", required=True)
+    for name in ("show", "set", "disable"):
+        item = strategies.add_parser(name)
+        item.add_argument("instrument")
+        if name != "show":
+            item.add_argument("--confirm", action="store_true")
+        if name == "show":
+            item.add_argument("--history", action="store_true")
+        if name == "set":
+            item.add_argument("--input", required=True)
+
+    events = commands.add_parser("event").add_subparsers(dest="action", required=True)
+    events.add_parser("ingest").add_argument("--input", required=True)
+    listing = events.add_parser("list")
+    listing.add_argument("--id")
+    listing.add_argument("--instrument")
+    listing.add_argument("--topic")
+    listing.add_argument("--kind", choices=finance_events.KINDS)
+    listing.add_argument("--status", choices=finance_events.STATES)
+    listing.add_argument("--days", type=int, choices=range(1, 366))
+    listing.add_argument("--history", action="store_true")
+
+
+def run_monitor(args, home, db, storage):
+    now = datetime.now(timezone.utc)
+    action = args.action
+    if args.command == "event":
+        with connect(home, public=True) as public:
+            public.executescript(finance_events.SCHEMA)
+            if action == "ingest":
+                raw = read_json(args.input)
+                public.execute("BEGIN IMMEDIATE")
+                return [finance_events.ingest(public, item, now) for item in (raw if isinstance(raw, list) else [raw])]
+            records = finance_events.records(public, args.id, args.history)
+        matches = [row for row in records if
+                   (args.kind is None or row["kind"] == args.kind) and
+                   (args.status is None or row["status"] == args.status) and
+                   (args.topic is None or args.topic.casefold() in row["topics"]) and
+                   (args.instrument is None or args.instrument.upper() in row["instruments"])]
+        return finance_events.upcoming(matches, now, now + timedelta(days=args.days)) if args.days else matches
+
+    db.executescript(monitor.SCHEMA)
+    if args.command == "strategy":
+        if action == "show":
+            return monitor.strategy(db, args.instrument, history=args.history)
+        return monitor.change_strategy(db, args.instrument, read_json(args.input) if action == "set" else None,
+                                       storage["preferred_language"], now, disable=action == "disable",
+                                       confirm=args.confirm)
+    settings = monitor.config(db)
+    if action == "config":
+        return monitor.with_config_warnings(settings, storage["preferred_language"])
+    if action == "configure":
+        if args.confirm:
+            db.execute("BEGIN IMMEDIATE")
+        return monitor.with_config_warnings(monitor.configure(db, read_json(args.input), args.confirm),
+                                            storage["preferred_language"])
+    if action == "calendar-import":
+        return monitor.import_calendar(db, read_json(args.input), args.confirm)
+    if action == "tick":
+        return monitor.tick(db, home, settings, now)
+    if action == "collect":
+        return monitor.collect_task(db, home, storage, settings, args.task, now)
+    if action == "finish":
+        raw = read_json(args.input)
+        if isinstance(raw, dict):
+            raw.setdefault("language", storage["preferred_language"])
+        with monitor.task_lock(db, home, args.task):
+            result = monitor.finish_task(db, args.task, raw, now)
+            db.commit()
+            return result
+    if action == "decide":
+        return monitor.decide(db, args.evaluation, read_json(args.input), settings, monitor.public_events(home), now)
+    if action == "bars":
+        return finance_intraday.history(home, storage["market_format"],
+                                        finance_sessions.instrument_code(args.instrument), iso_date(args.date))
+    if action == "ingest-bars":
+        return finance_intraday.import_bars(home, storage["market_format"], read_records(args.input),
+                                            monitor.calendar_overrides(db), now)
+    if action == "alerts":
+        return monitor.pending(db, now, monitor.public_events(home), monitor.active_instruments(db, settings))
+    matched = db.execute("UPDATE monitor_alerts SET acknowledged_at=coalesce(acknowledged_at,?) WHERE id=?",
+                         (now.isoformat(), args.id)).rowcount
+    return {"id": args.id, "acknowledged": bool(matched)}
 
 
 def documents(args, home, config):
@@ -156,13 +270,15 @@ def run(args):
     if command == "market" and args.action == "collect" and not args.save:
         return collect_market(args)
     if not (home / "private.sqlite3").exists():
-        if command in ("status", "scheduled"):
+        if command in ("status", "scheduled") or command == "monitor" and args.action == "tick":
             return {"status": "needs_setup", "data_dir": str(home), "formats": FORMATS}
         raise ValueError("first confirm the storage path, format and language with init --confirm")
     with connect(home) as db:
         config = settings(db)
         if command in ("status", "init"):
             return {"status": "ready", "data_dir": str(home), **config}
+        if command in ("monitor", "strategy", "event"):
+            return run_monitor(args, home, db, config)
         if command == "report":
             return documents(args, home, config)
         if command == "market":
@@ -234,12 +350,14 @@ def run(args):
             valuation = read_json(args.valuation) if args.valuation else None
             collection = {}
             yahoo_collection = {}
+            crypto_collection = {}
             if command == "scheduled" and args.collect:
                 since, until = query_window(until=args.as_of, days=args.days)
                 instruments = symbols(args.instrument) if args.instrument else [row["instrument"] for row in portfolio.tracked(db)]
                 batches = market_batch.collect(instruments, "daily", since, until, include_news=not args.no_news, limit=5)
                 collection = batches["mainland_collection"]
                 yahoo_collection = batches["yahoo_collection"]
+                crypto_collection = batches.get("crypto_collection", {})
                 for batch in batches.values():
                     fetched = batch.pop("observations")
                     if fetched:
@@ -264,6 +382,7 @@ def run(args):
             return {"as_of": args.as_of, "language": config["preferred_language"],
                     "portfolio": result, "public_reports": evidence,
                     **({"mainland_collection": collection, "yahoo_collection": yahoo_collection} if args.collect else {}),
+                    **({"crypto_collection": crypto_collection} if crypto_collection else {}),
                     "market_changes": market.session_changes(home, config["market_format"], args.as_of, observations)[:10] if observations else [],
                     "public_observations": observations[:20], "public_observation_count": len(observations)}
     raise ValueError("unsupported command")
@@ -273,7 +392,7 @@ def main():
     args = parser().parse_args()
     try:
         result = run(args)
-    except (ValueError, OSError, ImportError, sqlite3.Error, KeyError, TypeError, AttributeError) as error:
+    except (ValueError, OSError, ImportError, sqlite3.Error, KeyError, TypeError, AttributeError, RuntimeError) as error:
         raise SystemExit(str(error)) from error
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
 

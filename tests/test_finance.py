@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from decimal import Decimal
 from pathlib import Path
@@ -148,7 +148,9 @@ class FinanceTest(unittest.TestCase):
         sys.path.insert(0, str(SCRIPT.parent))
         self.addCleanup(sys.path.remove, str(SCRIPT.parent))
         import finance
+        import finance_crypto
         import finance_yahoo
+        from yfinance.exceptions import YFRateLimitError
 
         ak = Mock()
         ak.stock_zh_a_hist_em.return_value = pd.DataFrame([
@@ -159,19 +161,29 @@ class FinanceTest(unittest.TestCase):
             "发布时间": DAY + " 16:00:00", "文章来源": "Example",
         }])
         ak.fund_etf_hist_em.side_effect = TimeoutError("upstream timeout")
+        ak.stock_hk_hist_sina.return_value = pd.DataFrame([{"date": DAY, "close": 420}])
 
         def yahoo_history(symbol, *args, **kwargs):
             if symbol == "AAPL":
                 raise TimeoutError("Yahoo upstream timeout")
-            self.assertEqual(symbol, "BTC-USD")
-            data = pd.DataFrame([{"date": pd.Timestamp(DAY).date(), "close": 100.0,
-                                  "open": 95.0, "high": 102.0, "low": 93.0, "volume": 8}])
-            return data, {"currency": "USD", "exchangeName": "CCC", "instrumentType": "CRYPTOCURRENCY",
-                          "exchangeTimezoneName": "UTC"}
+            if symbol == "0700.HK":
+                raise YFRateLimitError()
+            self.fail(f"Unexpected Yahoo history request for {symbol}")
+
+        def crypto_data(url, params):
+            if "binance" in url:
+                raise ValueError("pair unavailable")
+            self.assertTrue(url.endswith("/OHLC"))
+            self.assertEqual(params["pair"], "XBTUSD")
+            days = [datetime(2026, 11, day, tzinfo=timezone.utc) for day in (27, 28)]
+            return {"error": [], "result": {"XXBTZUSD": [
+                [int(day.timestamp()), "95", "102", "93", "100", "95", "8", 3] for day in days
+            ]}}
 
         def direct(*args):
             with patch.object(finance.cn_market, "client", return_value=ak):
-                with patch.object(finance_yahoo, "daily_history", side_effect=yahoo_history):
+                with (patch.object(finance_yahoo, "daily_history", side_effect=yahoo_history),
+                      patch.object(finance_crypto, "get_json", side_effect=crypto_data)):
                     return finance.run(finance.parser().parse_args(["--data-dir", str(self.home), *args]))
 
         look_up = direct("market", "collect", "--instrument", "SH:600000", "--until", DAY)
@@ -199,6 +211,7 @@ class FinanceTest(unittest.TestCase):
         self.run_finance("track", "add", "SH:510300")
         self.run_finance("track", "add", "BTC-USD")
         self.run_finance("track", "add", "AAPL")
+        self.run_finance("track", "add", "0700.HK")
         self.run_finance("track", "add", "USD/ZAR")
         brief = direct("scheduled", "--as-of", DAY, "--collect")
         self.assertEqual(brief["mainland_collection"]["errors"][0]["instrument"], "SH:510300")
@@ -207,12 +220,83 @@ class FinanceTest(unittest.TestCase):
         self.assertEqual(brief["yahoo_collection"]["skipped_reference_fx"], ["USD/ZAR"])
         repeat = direct("scheduled", "--as-of", DAY, "--collect")
         self.assertEqual(repeat["public_observations"], brief["public_observations"])
-        self.assertEqual([item["instrument"] for item in repeat["public_observations"]], ["BTC-USD", "SH:600000"])
-        self.assertEqual(repeat["public_observations"][0]["unit"], "coin")
+        self.assertEqual([item["instrument"] for item in repeat["public_observations"]], ["0700.HK", "BTC-USD", "SH:600000"])
+        self.assertEqual(repeat["public_observations"][0]["source"], "AKShare/stock_hk_hist_sina")
+        self.assertEqual(repeat["public_observations"][1]["unit"], "coin")
+        self.assertEqual(repeat["crypto_collection"]["results"][0]["source"], "Kraken Spot")
+        ak.stock_hk_hist_sina.assert_called_with(symbol="00700", period="daily", adjust="")
         overrides = direct("scheduled", "--as-of", DAY, "--collect", "--instrument", "SH:600000", "--days", "1", "--no-news")
         self.assertEqual(overrides["mainland_collection"]["headlines"], [])
         self.assertEqual(overrides["yahoo_collection"]["results"], [])
         self.assertEqual([row["instrument"] for row in overrides["public_observations"]], ["SH:600000"])
+
+    def test_sina_daily_and_quote_fallback(self):
+        import pandas as pd
+        from requests import HTTPError, Response
+        from yfinance.exceptions import YFRateLimitError
+
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import finance_akshare as ak
+        from market_query import query
+
+        sina = Mock()
+        sina.stock_us_hist_sina.return_value = pd.DataFrame([
+            {"date": "2020-01-03", "close": 120},
+            {"date": "2020-01-02", "open": 110, "close": 115, "volume": 100},
+        ])
+        before_close = datetime(2020, 1, 3, 19, tzinfo=timezone.utc)
+        bars = ak.sina_daily(sina, "AAPL", "2020-01-02", "2020-01-03", now=before_close)
+        self.assertEqual([bar["date"] for bar in bars], ["2020-01-02"])
+        self.assertEqual(bars[0]["currency"], "USD")
+        self.assertEqual(bars[0]["basis"], "raw")
+        yahoo = Mock()
+        yahoo.Ticker.return_value.history.side_effect = YFRateLimitError()
+        with patch.object(ak, "client", return_value=sina) as fallback:
+            daily = query("yfinance", ["AAPL", "BTC-USD"], "daily", "2020-01-02", "2020-01-03", client=yahoo)
+            self.assertEqual(daily["results"][0]["source"], "AKShare/stock_us_hist_sina")
+            self.assertEqual(daily["errors"][0]["instrument"], "BTC-USD")
+            fallback.assert_called_once_with()
+            with patch.object(ak, "sina_daily", return_value=bars):
+                quote = query("yfinance", ["AAPL"], "quote", None, None, client=yahoo, use_cache=False)
+            self.assertEqual(quote["quotes"][0]["price"], 115)
+            self.assertEqual(quote["quotes"][0]["extra"]["price_type"], "daily_bar_close")
+            self.assertIsNone(quote["quotes"][0]["asof_unix"])
+            response = Response()
+            response.status_code = 429
+            yahoo.Ticker.return_value.history.side_effect = HTTPError(response=response)
+            sina.stock_us_hist_sina.side_effect = TimeoutError("upstream timeout")
+            failed = query("yfinance", ["AAPL"], "daily", "2020-01-02", "2020-01-03", client=yahoo)
+            self.assertIn("Sina fallback failed: upstream timeout", failed["errors"][0]["error"])
+
+    def test_crypto_fallback_uses_exact_pair_and_distinguishes_reference_data(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import finance_crypto as crypto
+        from market_batch import collect
+
+        with patch.object(crypto, "get_json", side_effect=[
+            TimeoutError("Binance main unavailable"), [{"price": "100", "time": 15000}],
+        ]) as request:
+            quoted = collect(["BTC-USDT"], "quote", None, None)["crypto_collection"]["quotes"][0]
+        self.assertEqual(quoted["currency"], "USDT")
+        self.assertEqual(quoted["asof_unix"], 15)
+        self.assertEqual([call.args[0] for call in request.call_args_list],
+                         [f"{host}/api/v3/trades" for host in crypto.BINANCE])
+        self.assertEqual([call.args[1]["symbol"] for call in request.call_args_list], ["BTCUSDT", "BTCUSDT"])
+
+        end = datetime.now(timezone.utc).date() - timedelta(days=1)
+        day = (end - timedelta(days=1)).isoformat()
+        with patch.object(crypto, "get_json", side_effect=[
+            TimeoutError(), TimeoutError(), {"error": ["EQuery:Unknown asset pair"]},
+            {"prices": [[crypto.midnight(end) * 1000, 99]]},
+        ]) as request:
+            record, = crypto.market_data("BTC-USD", day, day)
+        self.assertEqual((record["date"], record["currency"], record["basis"]), (day, "USD", "reference"))
+        self.assertEqual((record["source"], record["open"], record["volume"]), ("CoinGecko", "", ""))
+        self.assertEqual([call.args[1]["symbol"] for call in request.call_args_list[:2]], ["BTCUSD", "BTCUSD"])
+        self.assertEqual(request.call_args_list[2].args[1]["pair"], "XBTUSD")
+        self.assertEqual(request.call_args_list[3].args[1]["vs_currency"], "usd")
 
     def test_yahoo_archive_requires_completed_session(self):
         import pandas as pd

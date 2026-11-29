@@ -85,7 +85,10 @@ def market_row(raw):
     if not re.fullmatch(r"[A-Z0-9.^:/_=-]+", row["instrument"]) or not row["market"].isalnum():
         raise ValueError("invalid instrument or market")
     row["date"] = iso_date(row["date"])
-    row["currency"] = currency(row["currency"])
+    if row["unit"] == "coin" and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,9}", row["currency"]):
+        row["currency"] = row["currency"].upper()
+    else:
+        row["currency"] = currency(row["currency"])
     if not row["source"] or not row["unit"] or row["basis"] not in ("raw", "forward_adjusted", "back_adjusted", "total_return", "reference"):
         raise ValueError("source, unit and price basis must be specified")
     for key in ("open", "high", "low", "close", "volume"):

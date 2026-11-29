@@ -9,9 +9,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import finance_akshare as ak
+import finance_crypto
 import finance_yahoo as yf
 from finance_market import FIELDS, archive_config, ingest
-from finance_quote import fetch_fx, fetch_quote, parse_fx_pair
+from finance_quote import fetch_fx, fetch_quote, fetch_sina_quote, parse_fx_pair
 from finance_reports import source_url
 from finance_store import data_home, iso_date, timestamp
 
@@ -83,6 +84,14 @@ def yahoo_news(client, instrument, since, until, limit):
 def records(provider, instrument, type_, since, until, client, limit, use_cache):
     if provider == "fx":
         return [asdict(fetch_fx(*parse_fx_pair(instrument), use_cache=use_cache))]
+    if provider == "crypto":
+        return finance_crypto.market_data(instrument, since, until)
+    if provider == "akshare" and ak.sina_symbol(instrument) and not parse_fx_pair(instrument):
+        if type_ == "quote":
+            return [asdict(fetch_sina_quote(instrument, client))]
+        if type_ == "daily":
+            return ak.sina_daily(client, instrument, since, until)
+        raise ValueError("AKShare headlines here are available for mainland stocks")
     if type_ == "quote":
         return [asdict(fetch_quote(instrument, use_cache=use_cache, client=client))]
     if provider == "akshare":
@@ -116,7 +125,7 @@ def query(provider, instruments, type_, since, until, *, limit=10, use_cache=Tru
     target = {"daily": "observations", "quote": "quotes", "news": "headlines"}[type_]
     for instrument in instruments:
         try:
-            if provider == "akshare":
+            if provider == "akshare" and (not ak.sina_symbol(instrument) or parse_fx_pair(instrument)):
                 ak.route(instrument)
             if provider == "yfinance" and (ak.mainland(instrument) or parse_fx_pair(instrument)):
                 raise ValueError("use a Yahoo ticker such as AAPL, BTC-USD, or 600000.SS")
@@ -125,6 +134,10 @@ def query(provider, instruments, type_, since, until, *, limit=10, use_cache=Tru
             summary = {"instrument": instrument, "rows": len(collected)}
             if type_ == "daily":
                 summary["latest_session"] = collected[-1]["date"] if collected else None
+                if provider == "crypto":
+                    summary["first_session"] = collected[0]["date"] if collected else None
+            if type_ in ("daily", "quote") and collected:
+                summary["source"] = collected[-1]["source"]
             result["results"].append(summary)
         except Exception as error:
             result["errors"].append({"instrument": instrument, "stage": type_, "error": str(error)})

@@ -1,0 +1,630 @@
+"""Harness-neutral monitor scheduling, strategy evaluations and delivery state."""
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from filelock import FileLock
+
+import finance_events as events
+import finance_intraday as intraday
+import finance_market as market
+import finance_portfolio as portfolio
+import finance_sessions as sessions
+import market_batch
+from finance_store import connect, decimal, language, object_keys
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS monitor_config (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS monitor_session_overrides (
+    market TEXT NOT NULL, day TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (market, day)
+);
+CREATE TABLE IF NOT EXISTS monitor_tasks (
+    id TEXT PRIMARY KEY, data TEXT NOT NULL, result TEXT, attempted_at TEXT, finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS instrument_strategies (
+    instrument TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, language TEXT NOT NULL,
+    enabled INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (instrument, revision)
+);
+CREATE TABLE IF NOT EXISTS monitor_evaluations (
+    id TEXT PRIMARY KEY, instrument TEXT NOT NULL, revision INTEGER NOT NULL, bar_end TEXT NOT NULL,
+    expires_at TEXT NOT NULL, data TEXT NOT NULL, result TEXT,
+    UNIQUE (instrument, revision, bar_end)
+);
+CREATE INDEX IF NOT EXISTS monitor_evaluations_session ON monitor_evaluations(instrument, bar_end);
+CREATE TABLE IF NOT EXISTS monitor_alerts (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT,
+    acknowledged_at TEXT
+);
+"""
+DEFAULTS = {"interval_minutes": 15, "close_bar_minutes": 5, "research_hours": 6, "event_days": 30, "event_hours": 24,
+            "max_age_minutes": 10, "daily_lookback": 20, "instruments": [], "topics": [],
+            "crypto_alert_window": None}
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def key(*values):
+    return hashlib.sha256(dump(values).encode()).hexdigest()[:32]
+
+
+def config(db):
+    row = db.execute("SELECT data FROM monitor_config WHERE id=1").fetchone()
+    return {**DEFAULTS, **(json.loads(row["data"]) if row else {})}
+
+
+def with_config_warnings(data, preferred_language):
+    if data["close_bar_minutes"] <= 60:
+        return data
+    message = (
+        "收盘后已另行归档日线。分钟 OHLCV 超过 1 小时会丢失较多盘内细节，建议设为 60 分钟或更短。"
+        if preferred_language.split("-")[0] == "zh" else
+        "Daily bars are archived separately. Close bars longer than one hour lose intraday detail. "
+        "Consider an interval of 60 minutes or less."
+    )
+    return {**data, "warnings": [{"code": "close_bar_interval_over_one_hour", "message": message}]}
+
+
+def configure(db, raw, confirm):
+    object_keys(raw, set(), set(DEFAULTS))
+    data = {**config(db), **raw}
+    limits = {"interval_minutes": (5, 120), "research_hours": (1, 48), "event_days": (1, 365),
+              "event_hours": (1, 168), "max_age_minutes": (1, 60), "daily_lookback": (1, 250)}
+    for name, (low, high) in limits.items():
+        if type(data[name]) is not int or not low <= data[name] <= high:
+            raise ValueError(f"{name} must be an integer from {low} to {high}")
+    intraday.validate_interval(data["close_bar_minutes"])
+    if not isinstance(data["instruments"], list):
+        raise ValueError("instruments must be an array")
+    data["instruments"] = sorted({sessions.instrument_code(item) for item in data["instruments"]})
+    data["topics"] = events.labels(data["topics"])
+    window = data["crypto_alert_window"]
+    if window is not None:
+        object_keys(window, {"timezone", "start", "end"}, set())
+        ZoneInfo(window["timezone"])
+        sessions.clock(window["start"])
+        sessions.clock(window["end"])
+        if window["start"] == window["end"]:
+            raise ValueError("use a null crypto_alert_window for all hours")
+    if confirm:
+        db.execute("INSERT OR REPLACE INTO monitor_config VALUES (1, ?)", (dump(data),))
+    return {"preview": not confirm, **data}
+
+
+def active_instruments(db, settings):
+    return settings["instruments"] or sorted({row["instrument"] for row in portfolio.tracked(db)})
+
+
+def strategy(db, instrument, *, history=False):
+    rows = db.execute("SELECT * FROM instrument_strategies WHERE instrument=? ORDER BY revision DESC",
+                      (sessions.instrument_code(instrument),))
+    if history:
+        return [dict(row) for row in rows]
+    return dict(row) if (row := rows.fetchone()) else None
+
+
+def change_strategy(db, instrument, raw, preferred_language, at, *, disable=False, confirm=False):
+    instrument = sessions.instrument_code(instrument)
+    if confirm:
+        db.execute("BEGIN IMMEDIATE")
+    previous = strategy(db, instrument)
+    if disable:
+        if previous is None:
+            raise ValueError("no strategy for this instrument")
+        body, lang = previous["body"], previous["language"]
+    else:
+        object_keys(raw, {"body"}, {"language"})
+        body = raw["body"].strip()
+        if not 1 <= len(body) <= 12000:
+            raise ValueError("strategy body must contain 1 to 12000 characters")
+        lang = language(raw.get("language", preferred_language))
+    enabled = not disable
+    if previous and (previous["body"], previous["language"], bool(previous["enabled"])) == (body, lang, enabled):
+        return {**previous, "preview": not confirm, "reused": True}
+    record = {"instrument": instrument, "revision": previous["revision"] + 1 if previous else 1,
+              "body": body, "language": lang, "enabled": enabled, "updated_at": at.isoformat()}
+    if confirm:
+        db.execute("INSERT INTO instrument_strategies VALUES (:instrument,:revision,:body,:language,:enabled,:updated_at)",
+                   record)
+        db.execute("UPDATE monitor_alerts SET expires_at=? WHERE kind='trade_review' AND acknowledged_at IS NULL "
+                   "AND json_extract(data,'$.instrument')=?", (at.isoformat(), instrument))
+    return {**record, "preview": not confirm}
+
+
+def queue(db, alert_id, kind, data, at, expires=None):
+    db.execute("INSERT OR IGNORE INTO monitor_alerts VALUES (?, ?, ?, ?, ?, NULL)",
+               (alert_id, kind, dump(data), at.isoformat(), expires.isoformat() if expires else None))
+    return alert_id
+
+
+def pending(db, at, records=(), instruments=None):
+    result = []
+    for row in db.execute("""SELECT * FROM monitor_alerts WHERE acknowledged_at IS NULL
+                            AND (expires_at IS NULL OR expires_at>?) ORDER BY created_at,id""", (at.isoformat(),)):
+        data = json.loads(row["data"])
+        if row["kind"] == "trade_review":
+            instrument = data["instrument"]
+            if (instruments is not None and instrument not in instruments) or events.halts(records, instrument, at, at):
+                continue
+        result.append({"id": row["id"], "kind": row["kind"], "created_at": row["created_at"], **data})
+    return result
+
+
+def pending_evaluations(db, instruments, at):
+    rows = db.execute("""SELECT * FROM monitor_evaluations WHERE result IS NULL AND expires_at>?
+                         ORDER BY bar_end DESC""", (at.isoformat(),))
+    newest = {}
+    for row in rows:
+        if row["instrument"] in instruments and row["instrument"] not in newest:
+            current = strategy(db, row["instrument"])
+            if current and current["enabled"] and current["revision"] == row["revision"]:
+                newest[row["instrument"]] = json.loads(row["data"])
+    return list(newest.values())
+
+
+def public_events(home):
+    with connect(home, public=True) as public:
+        public.executescript(events.SCHEMA)
+        return events.records(public)
+
+
+def event_alerts(db, records, instruments, settings, at):
+    if not instruments and not settings["topics"]:
+        return
+    hours = timedelta(hours=settings["event_hours"])
+    for event in records:
+        if event["importance"] != "high" or not event["verified_at"] or not events.relevant(event, instruments, settings["topics"]):
+            continue
+        start, end = events.bounds(event)
+        changed_at = event["material_changed_at"] or event["recorded_at"]
+        fresh = at - intraday.moment(changed_at) <= hours
+        active = event["status"] in ("tentative", "confirmed", "rescheduled")
+        if fresh and (event["material_changed_at"] or event["status"] == "released" and (end is None or at - end <= hours)):
+            change = (event["status"], event["starts_at"], event["ends_at"], event["timezone"], event["precision"])
+            alert_id = key("event_change", event["id"], changed_at, change)
+            db.execute("""UPDATE monitor_alerts SET expires_at=? WHERE kind='event' AND acknowledged_at IS NULL
+                          AND json_extract(data,'$.event.id')=? AND created_at<? AND id!=?""",
+                       (at.isoformat(), event["id"], changed_at, alert_id))
+            queue(db, alert_id, "event", {"reason": "event_changed", "event": event}, at,
+                  intraday.moment(changed_at) + hours)
+        elif start is not None and end >= at and start <= at + hours and active:
+            # A revised source note alone does not generate a new timing reminder.
+            timing = (event["starts_at"], event["ends_at"], event["timezone"])
+            queue(db, key("event_upcoming", event["id"], timing), "event", {"reason": "upcoming", "event": event},
+                  at, end if end > at else at + hours)
+
+
+def task_data(kind, market_code, day, instruments, session, slot, expires=None):
+    identifier = key(kind, market_code, day, slot.isoformat(), instruments)
+    return {"id": identifier, "kind": kind, "market": market_code, "session_date": day, "instruments": instruments,
+            "due_at": slot.isoformat(), "expires_at": expires.isoformat() if expires else None,
+            "calendar_source": session["source"] if session else None,
+            "segments": [[left.isoformat(), right.isoformat()] for left, right in session["segments"]] if session else []}
+
+
+def tick(db, home, settings, at):
+    instruments = active_instruments(db, settings)
+    grouped, issues = {}, []
+    for instrument in instruments:
+        place = sessions.market_for(instrument)
+        if place:
+            grouped.setdefault(place, []).append(instrument)
+        else:
+            issues.append({"instrument": instrument, "status": "unsupported_market"})
+    overrides = calendar_overrides(db)
+    due = []
+    step = timedelta(minutes=settings["interval_minutes"])
+    for place, selected in sorted(grouped.items()):
+        day = at.astimezone(ZoneInfo(sessions.ZONES[place])).date()
+        today = sessions.session(place, day, overrides)
+        if today is None:
+            issues.append({"market": place, "date": day.isoformat(), "status": "calendar_missing"})
+        else:
+            for index, (left, right) in enumerate(today["segments"]):
+                if left <= at < right:
+                    slot = left + ((at - left) // step) * step
+                    due.append(task_data("intraday", place, day.isoformat(), selected, today, slot, min(right, slot + step)))
+                following = today["segments"][index + 1][0] if index + 1 < len(today["segments"]) else None
+                if following and right <= at < following:
+                    due.append(task_data("break", place, day.isoformat(), selected, today, right, following))
+        # Recover the latest completed trading day after missed schedule calls or holidays.
+        for offset in range(8):
+            recent = day - timedelta(days=offset)
+            past = sessions.session(place, recent, overrides)
+            if past and past["close"] and past["close"] + timedelta(minutes=10) <= at:
+                due.append(task_data("close", place, recent.isoformat(), selected, past, past["close"] + timedelta(minutes=10)))
+                break
+    if instruments:
+        width = settings["research_hours"] * 3600
+        slot = datetime.fromtimestamp(int(at.timestamp()) // width * width, timezone.utc)
+        due.append(task_data("research", None, slot.date().isoformat(), instruments, None, slot,
+                             slot + timedelta(seconds=width)))
+
+    records = public_events(home)
+    db.execute("BEGIN IMMEDIATE")
+    event_alerts(db, records, instruments, settings, at)
+    tasks = []
+    for task in due:
+        row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task["id"],)).fetchone()
+        if not row:
+            db.execute("INSERT INTO monitor_tasks(id,data) VALUES (?,?)", (task["id"], dump(task)))
+        else:
+            task = json.loads(row["data"])
+            if row["finished_at"] or not retry_ready(row["attempted_at"], task, at):
+                continue
+        tasks.append(task)
+    return {"tasks": tasks, "issues": issues, "pending_alerts": pending(db, at, records, instruments),
+            "pending_evaluations": pending_evaluations(db, instruments, at)}
+
+
+def calendar_overrides(db):
+    return {(row["market"], row["day"]): json.loads(row["data"])
+            for row in db.execute("SELECT * FROM monitor_session_overrides")}
+
+
+def import_calendar(db, raw, confirm):
+    entries = [sessions.override(item) for item in (raw if isinstance(raw, list) else [raw])]
+    if confirm:
+        db.executemany("INSERT OR REPLACE INTO monitor_session_overrides VALUES (?, ?, ?)",
+                       [(row["market"], row["date"], dump(row)) for row in entries])
+    return {"preview": not confirm, "sessions": entries}
+
+
+def source_key(row):
+    return row["source"], row["currency"], row["basis"], row["interval_minutes"], row["volume_unit"] or ""
+
+
+def retry_ready(attempted, task, at):
+    minutes = 30 if task["kind"] == "close" else 5
+    return attempted is None or at - intraday.moment(attempted) >= timedelta(minutes=minutes)
+
+
+def crypto_alert_allowed(settings, at):
+    window = settings["crypto_alert_window"]
+    if not window:
+        return True
+    now = at.astimezone(ZoneInfo(window["timezone"])).time()
+    opening, closing = sessions.clock(window["start"]), sessions.clock(window["end"])
+    return opening <= now < closing if opening < closing else now >= opening or now < closing
+
+
+def candidate(db, home, file_format, instrument, selected_strategy, rows, quality, day, settings, at, expires):
+    if not selected_strategy or not selected_strategy["enabled"]:
+        return {"status": "no_strategy"}
+    if not rows:
+        return {"status": "no_completed_data"}
+    latest = max(rows, key=lambda row: row["end_at"])
+    if latest["market"] == "CRYPTO" and not crypto_alert_allowed(settings, at):
+        return {"status": "outside_alert_window"}
+    age = timedelta(minutes=settings["max_age_minutes"])
+    if at - intraday.moment(latest["end_at"]) > age:
+        return {"status": "stale", "latest": latest}
+    if not latest["volume"] or decimal(latest["volume"]) == 0:
+        return {"status": "no_confirmed_trades", "latest": latest}
+    prior = [row for row in rows if row["end_at"] < latest["end_at"] and source_key(row) == source_key(latest)]
+    prior_session = datetime.fromisoformat(day).date()
+    for offset in range(1, 8):
+        date_key = (prior_session - timedelta(days=offset)).isoformat()
+        archived = intraday.history(home, file_format, instrument, date_key)
+        compatible = [row for row in archived if source_key(row) == source_key(latest)]
+        if compatible:
+            prior = compatible + prior
+            break
+    daily_source = {"AKShare/stock_zh_a_hist_min_em": "AKShare/stock_zh_a_hist_em",
+                    "AKShare/fund_etf_hist_min_em": "AKShare/fund_etf_hist_em"}.get(latest["source"], latest["source"])
+    daily = market.history(home, file_format, instrument=instrument, until=day, limit=settings["daily_lookback"] * 3)
+    daily = [row for row in daily if row["date"] < day and row["currency"] == latest["currency"]
+             and row["basis"] == "raw" and row["source"] == daily_source][:settings["daily_lookback"]]
+    if not prior and not daily:
+        return {"status": "insufficient_history", "latest": latest}
+    identifier = key("evaluation", instrument, selected_strategy["revision"], latest["end_at"])
+    packet = {"id": identifier, "instrument": instrument, "strategy": selected_strategy, "latest": latest,
+              "intraday_coverage": quality, "intraday_history": prior[-120:], "daily_history": daily}
+    expiry = min(expires, intraday.moment(latest["end_at"]) + age)
+    if expiry <= at:
+        return {"status": "stale", "latest": latest}
+    db.execute("INSERT OR IGNORE INTO monitor_evaluations VALUES (?, ?, ?, ?, ?, ?, NULL)",
+               (identifier, instrument, selected_strategy["revision"], latest["end_at"], expiry.isoformat(), dump(packet)))
+    stored = db.execute("SELECT * FROM monitor_evaluations WHERE id=?", (identifier,)).fetchone()
+    if stored["result"] or stored["expires_at"] <= at.isoformat():
+        return {"status": "already_evaluated", "latest": latest}
+    return {"status": "evaluate", "evaluation": json.loads(stored["data"])}
+
+
+def decide(db, identifier, raw, settings, records, at):
+    object_keys(raw, {"status", "reason"}, {"evidence"})
+    status = raw["status"]
+    if status not in ("met", "not_met", "insufficient_evidence") or not raw["reason"].strip():
+        raise ValueError("provide an evaluation status and explanation")
+    db.execute("BEGIN IMMEDIATE")
+    row = db.execute("SELECT * FROM monitor_evaluations WHERE id=?", (identifier,)).fetchone()
+    if row is None:
+        raise ValueError("unknown evaluation")
+    if row["result"]:
+        return {**json.loads(row["result"]), "reused": True}
+    current = strategy(db, row["instrument"])
+    packet = json.loads(row["data"])
+    if row["expires_at"] <= at.isoformat() or not current or not current["enabled"] or current["revision"] != row["revision"]:
+        raise ValueError("evaluation expired or strategy has changed")
+    if row["instrument"] not in active_instruments(db, settings):
+        raise ValueError("instrument is no longer monitored")
+    latest = packet["latest"]
+    place = latest["market"]
+    session = sessions.session(place, at.astimezone(ZoneInfo(sessions.ZONES[place])).date(), calendar_overrides(db))
+    if not session or not any(left <= at < right for left, right in session["segments"]):
+        raise ValueError("market is no longer in a monitored session")
+    if place == "CRYPTO" and not crypto_alert_allowed(settings, at):
+        raise ValueError("outside the configured crypto alert window")
+    if events.halts(records, row["instrument"], at, at):
+        raise ValueError("the instrument is under a verified trading halt")
+    allowed = {item["end_at"] for item in [packet["latest"], *packet["intraday_history"]]}
+    allowed.update(item["date"] for item in packet["daily_history"])
+    evidence = raw.get("evidence", [])
+    if not isinstance(evidence, list) or set(evidence) - allowed:
+        raise ValueError("evidence must reference a supplied bar end timestamp or daily date")
+    if status == "met" and (row["bar_end"] not in evidence or not set(evidence) - {row["bar_end"]}):
+        raise ValueError("a trade review needs current and historical evidence")
+    previous = db.execute("""SELECT bar_end,result FROM monitor_evaluations WHERE instrument=? AND revision=?
+                            AND result IS NOT NULL AND json_extract(result,'$.status')!='insufficient_evidence'
+                            ORDER BY bar_end DESC LIMIT 1""", (row["instrument"], row["revision"])).fetchone()
+    if previous and previous["bar_end"] > row["bar_end"]:
+        raise ValueError("a newer observation has already been evaluated")
+    result = {"id": identifier, "status": status, "reason": raw["reason"], "evidence": evidence}
+    if status == "met" and (not previous or json.loads(previous["result"])["status"] != "met"):
+        result["alert_id"] = queue(db, key("trade_review", identifier), "trade_review",
+                                   {"instrument": row["instrument"], "reason": raw["reason"], "evidence": evidence,
+                                    "latest": latest, "strategy_revision": row["revision"]}, at,
+                                   intraday.moment(row["expires_at"]))
+    db.execute("UPDATE monitor_evaluations SET result=? WHERE id=?", (dump(result), identifier))
+    return result
+
+
+def recent_evidence(db, instruments, lower, upper):
+    records = []
+    for instrument in instruments:
+        for row in db.execute("""SELECT result FROM monitor_evaluations WHERE instrument=? AND bar_end>? AND bar_end<=?
+                                AND result IS NOT NULL ORDER BY bar_end""", (instrument, lower, upper)):
+            evaluation = json.loads(row["result"])
+            if evaluation["status"] == "met":
+                records.append({"instrument": instrument, **evaluation})
+    return records
+
+
+def task_lock(db, home, task_id):
+    row = db.execute("SELECT data FROM monitor_tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        raise ValueError("unknown monitor task")
+    task = json.loads(row["data"])
+    return FileLock(str(home / f'.monitor-{task["market"] or "global"}-{task["kind"]}.lock'), timeout=15)
+
+
+def collect_task(db, home, storage, settings, task_id, at):
+    with task_lock(db, home, task_id):
+        row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task_id,)).fetchone()
+        task = json.loads(row["data"])
+        previous = json.loads(row["result"]) if row["result"] else None
+        if row["finished_at"]:
+            if task["kind"] == "intraday" and previous:
+                # Return an undecided packet again if the caller lost the first response.
+                for item in previous["observations"]:
+                    packet = item.get("evaluation")
+                    if not packet:
+                        continue
+                    evaluation = db.execute("SELECT result,expires_at FROM monitor_evaluations WHERE id=?",
+                                            (packet["id"],)).fetchone()
+                    current = strategy(db, item["instrument"])
+                    if evaluation["result"] or evaluation["expires_at"] <= at.isoformat() or (
+                        not current or current["revision"] != packet["strategy"]["revision"]
+                    ):
+                        item.pop("evaluation")
+                        item["strategy_status"] = "already_collected"
+            return {**task, **(previous or {}), "reused": True}
+        if task["expires_at"] and at >= intraday.moment(task["expires_at"]):
+            return {**task, "status": "expired"}
+        if not set(task["instruments"]) <= set(active_instruments(db, settings)):
+            raise ValueError("task selection changed; run monitor tick again")
+        if previous and not retry_ready(row["attempted_at"], task, at):
+            return {**task, **previous, "reused": True}
+        if task["kind"] == "research":
+            result = run_research(db, home, settings, task, at)
+        else:
+            result = collect_prices(db, home, storage, settings, task, at)
+        # Only intraday work has no research completion step.
+        finished = at.isoformat() if task["kind"] == "intraday" else None
+        db.execute("UPDATE monitor_tasks SET attempted_at=?, result=?, finished_at=? WHERE id=?",
+                   (at.isoformat(), dump(result), finished, task_id))
+        db.commit()
+        return {**task, **result}
+
+
+def run_research(db, home, settings, task, at):
+    collected, coverage = [], []
+    for source, collect in ((events.FED_CALENDAR, events.fed_events),
+                            (events.ECB_CALENDAR, events.ecb_events), (events.BLS_ICS, events.bls_events)):
+        try:
+            updates = collect(at, settings["event_days"])
+            with connect(home, public=True) as public:
+                public.executescript(events.SCHEMA)
+                public.execute("BEGIN IMMEDIATE")
+                saved = [events.ingest(public, item, at, automatic=True) for item in updates]
+            collected.extend(saved)
+            coverage.append({"source": source, "status": "checked", "received": len(saved)})
+        except Exception as error:
+            coverage.append({"source": source, "status": "unavailable", "error": str(error)})
+    records = public_events(home)
+    event_alerts(db, records, task["instruments"], settings, at)
+    return {"status": "awaiting_research", "coverage": coverage, "event_updates": collected,
+            "sources": events.SOURCE_GROUPS, "topics": settings["topics"],
+            "upcoming": task_events(records, task, settings, at),
+            "calendar_review": sessions.next_trading_days(task["instruments"], at, calendar_overrides(db)),
+            "event_review": {"from_utc": at.isoformat(),
+                             "through_utc": (at + timedelta(days=settings["event_days"])).isoformat(),
+                             "kinds": ["central_bank", "policy", "election", "earnings", "company", "economic_release"]}}
+
+
+def task_events(records, task, settings, at):
+    selected = [item for item in records if events.relevant(item, task["instruments"], settings["topics"])]
+    return events.upcoming(selected, at, at + timedelta(days=settings["event_days"]))
+
+
+def collect_prices(db, home, storage, settings, task, at):
+    kind, place, day = task["kind"], task["market"], task["session_date"]
+    segments = [(intraday.moment(left), intraday.moment(right)) for left, right in task["segments"]]
+    if kind == "break":
+        segments = segments[:1]
+    end = min(at, segments[-1][1]) if segments else at
+    requested = settings["close_bar_minutes"] if kind == "close" else 5
+    observations = []
+    # Gather public inputs before opening a private write transaction.
+    collected = []
+    records = public_events(home)
+    for instrument in task["instruments"]:
+        if not segments:
+            observations.append({"instrument": instrument, "status": "daily_only"})
+            continue
+        if kind == "intraday" and (halts := events.halts(records, instrument, at, at)):
+            observations.append({"instrument": instrument, "status": "halted", "halts": halts})
+            continue
+        rows, quality, failures = intraday.collect_bars(instrument, place, day, segments, end, backfill=kind == "close")
+        stored = intraday.archive_bars(home, storage["market_format"], instrument, day, rows)
+        candidates = {}
+        for row in stored:
+            start_at, end_at = intraday.moment(row["start_at"]), intraday.moment(row["end_at"])
+            size = timedelta(minutes=int(row["interval_minutes"]))
+            if end_at <= end and any(
+                left <= start_at < end_at == min(start_at + size, right) and (start_at - left) % size == timedelta()
+                for left, right in segments
+            ):
+                candidates.setdefault(source_key(row), []).append(row)
+        if kind == "close":
+            rollups = {}
+            for series in sorted(candidates.values(), key=lambda items: int(items[0]["interval_minutes"]), reverse=True):
+                if int(series[0]["interval_minutes"]) < requested:
+                    for row in intraday.aggregate_bars(series, segments, end, requested):
+                        rollups[source_key(row), row["start_at"]] = row
+            for (identity, start_at), row in rollups.items():
+                native = candidates.setdefault(identity, [])
+                native[:] = [item for item in native if item["start_at"] != start_at]
+                native.append(row)
+        if candidates:
+            # Compare compatible series against their own expected session coverage.
+            choices = []
+            for series in candidates.values():
+                checked = intraday.coverage(series, segments, end, int(series[0]["interval_minutes"]))
+                missing_minutes = checked["missing_minutes"]
+                latest_at = max(intraday.moment(item["end_at"]).timestamp() for item in series)
+                rank = (missing_minutes, checked["interval_minutes"] != requested,
+                        checked["interval_minutes"], -latest_at) if kind == "close" else (
+                    -latest_at, checked["interval_minutes"], missing_minutes,
+                )
+                choices.append((rank, series, checked))
+            _, rows, quality = min(choices, key=lambda item: item[0])
+            if kind == "close" and quality["interval_minutes"] == requested:
+                selected_rollups = [row for row in rows if (source_key(row), row["start_at"]) in rollups]
+                if selected_rollups:
+                    intraday.archive_bars(home, storage["market_format"], instrument, day, selected_rollups)
+        elif kind == "close":
+            quality = intraday.coverage([], segments, end, requested)
+        rows.sort(key=lambda item: item["end_at"])
+        observed = {"instrument": instrument, "coverage": quality, "failures": failures}
+        if kind == "close":
+            observed["requested_interval_minutes"] = requested
+        if rows:
+            last = rows[-1]
+            observed["latest"] = last
+            observed["session_summary"] = {
+                "source": last["source"], "currency": last["currency"], "open": rows[0]["open"],
+                "high": max((item["high"] for item in rows), key=decimal),
+                "low": min((item["low"] for item in rows), key=decimal), "close": last["close"],
+                **{name: str(sum(decimal(item[name]) for item in rows)) if all(item[name] for item in rows) else None
+                   for name in ("volume", "turnover", "trade_count")},
+            }
+        observed["status"] = ("available" if not quality["missing"] else "partial") if rows else (
+            "source_error" if any(item["status"] == "source_error" for item in failures) else "no_data"
+        )
+        if rows and all(row["volume"] and decimal(row["volume"]) == 0 for row in rows):
+            observed["status"] = "no_reported_trades"
+        if known_halts := events.halts(records, instrument, segments[0][0], end):
+            observed["halts"] = known_halts
+        if kind == "intraday":
+            collected.append((instrument, observed, rows))
+        observations.append(observed)
+
+    if kind == "intraday":
+        db.execute("BEGIN IMMEDIATE")
+        for instrument, observed, rows in collected:
+            opt = candidate(db, home, storage["market_format"], instrument, strategy(db, instrument), rows,
+                            observed["coverage"], day, settings, at, intraday.moment(task["expires_at"]))
+            if "latest" in opt:
+                opt.pop("latest")
+            observed["strategy_status"] = opt.pop("status")
+            observed.update(opt)
+        return {"status": "collected", "observations": observations}
+
+    daily = []
+    day_errors = []
+    if kind == "close":
+        batches = market_batch.collect(task["instruments"], "daily", day, day)
+        for batch in batches.values():
+            daily.extend(item for item in batch["observations"] if item["date"] == day)
+            day_errors.extend(batch["errors"])
+        if daily:
+            market.ingest(home, daily, storage["market_format"])
+        daily = [item for item in market.same_day(home, storage["market_format"], day)
+                 if item["instrument"] in task["instruments"]]
+    news = market_batch.collect(task["instruments"], "news", day, day)
+    headlines = [item for part in news.values() for item in part["headlines"]]
+    news_errors = [item for part in news.values() for item in part["errors"]]
+    lower = segments[0][0].isoformat() if segments else f"{day}T00:00:00+00:00"
+    bars_missing = any(item.get("coverage", {}).get("missing") for item in observations)
+    daily_missing = sorted(set(task["instruments"]) - {row["instrument"] for row in daily}) if kind == "close" else []
+    return {"status": "awaiting_research", "observations": observations, "daily": daily, "daily_missing": daily_missing,
+            "daily_errors": day_errors, "headlines": headlines, "news_errors": news_errors,
+            "strategy_matches": recent_evidence(db, task["instruments"], lower, end.isoformat()),
+            "upcoming": task_events(records, task, settings, at), "sources": events.SOURCE_GROUPS,
+            "topics": settings["topics"], "archive_incomplete": bool(bars_missing or daily_missing)}
+
+
+def finish_task(db, task_id, raw, at):
+    object_keys(raw, {"summary", "coverage"}, {"language", "report_ids", "changed"})
+    if not isinstance(raw["summary"], str) or not isinstance(raw["coverage"], list):
+        raise ValueError("provide a summary string and source coverage array")
+    changed = raw.get("changed", True)
+    if type(changed) is not bool:
+        raise ValueError("changed must be true or false")
+    if changed and not raw["summary"].strip():
+        raise ValueError("a changed summary requires text")
+    if raw.get("language"):
+        language(raw["language"])
+    report_ids = raw.get("report_ids", [])
+    if not isinstance(report_ids, list) or any(type(item) is not int or item <= 0 for item in report_ids):
+        raise ValueError("report_ids must contain positive public report IDs")
+    for item in raw["coverage"]:
+        object_keys(item, {"source", "status"}, {"detail"})
+        if item["status"] not in ("checked", "unavailable", "not_checked") or not item["source"].strip():
+            raise ValueError("record source coverage as checked, unavailable or not_checked")
+
+    db.execute("BEGIN IMMEDIATE")
+    row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task_id,)).fetchone()
+    if not row or not row["result"] or json.loads(row["data"])["kind"] == "intraday":
+        raise ValueError("collect the research or session task before finishing it")
+    task, result = json.loads(row["data"]), json.loads(row["result"])
+    prior = result.get("brief")
+    if row["finished_at"] or prior == raw:
+        return {"id": task_id, "status": "finished" if row["finished_at"] else "archive_incomplete", "reused": True}
+    result["brief"] = raw
+    incomplete = task["kind"] == "close" and result["archive_incomplete"]
+    if changed:
+        # A partial close digest can be followed by one final digest when missing data arrives.
+        alert_id = key("brief", task_id, incomplete)
+        queue(db, alert_id, "brief", {"task_id": task_id, "task_kind": task["kind"],
+                                     "market": task["market"], "session_date": task["session_date"],
+                                     "archive_incomplete": incomplete, "summary": raw["summary"]}, at)
+    else:
+        alert_id = None
+    db.execute("UPDATE monitor_tasks SET result=?, finished_at=? WHERE id=?",
+               (dump(result), None if incomplete else at.isoformat(), task_id))
+    return {"id": task_id, "status": "archive_incomplete" if incomplete else "finished", "alert_id": alert_id}

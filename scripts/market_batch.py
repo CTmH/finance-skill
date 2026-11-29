@@ -4,6 +4,7 @@
 import argparse
 
 import finance_akshare as ak
+import finance_crypto
 import finance_portfolio as portfolio
 from finance_store import connect
 from market_query import add_query_options, archive_config, options, output, parse_fx_pair, query, symbols
@@ -13,13 +14,21 @@ def collect(instruments, type_, since, until, *, include_news=False, include_yah
     instruments = symbols(instruments)
     mainland = [item for item in instruments if ak.mainland(item)]
     reference_fx = [item for item in instruments if parse_fx_pair(item)]
-    yahoo = [item for item in instruments if item not in mainland and item not in reference_fx]
+    crypto = [item for item in instruments if item not in reference_fx and finance_crypto.pair(item)] if type_ != "news" else []
+    yahoo = [item for item in instruments if item not in mainland and item not in reference_fx and item not in crypto]
     result = {
         "mainland_collection": query("akshare", mainland, type_, since, until, limit=limit,
                                      include_news=include_news),
         "yahoo_collection": query("yfinance", yahoo, type_, since, until, limit=limit,
                                   use_cache=use_cache, include_news=include_news and include_yahoo_news),
     }
+    if crypto:
+        result["crypto_collection"] = query("crypto", crypto, type_, since, until)
+        if include_news and include_yahoo_news:
+            news = query("yfinance", [item for item in crypto if not item.startswith("CRYPTO:")],
+                         "news", since, until, limit=limit, use_cache=use_cache)
+            result["crypto_collection"]["headlines"] = news["headlines"]
+            result["crypto_collection"]["errors"].extend(news["errors"])
     if reference_fx and type_ == "quote":
         result["fx_collection"] = query("fx", reference_fx, type_, since, until, use_cache=use_cache)
     elif reference_fx:

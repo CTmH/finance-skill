@@ -7,11 +7,14 @@ Use the same arguments with `yf_query.py` and `ak_query.py`. Symbols may be posi
 ```sh
 uv run --locked --extra market python scripts/yf_query.py AAPL BTC-USD --days 7
 uv run --locked --extra market python scripts/ak_query.py SH:600000 --type news --limit 5
+uv run --locked --extra market python scripts/ak_query.py AAPL 0700.HK --days 7
 uv run --locked --extra market python scripts/market_batch.py AAPL SH:510300 --days 7 --format csv
 uv run --locked --extra market python scripts/market_batch.py --watchlist --days 7 --save
 ```
 
 `market_batch.py` routes mixed symbols to their providers and may use `--watchlist` in place of explicit symbols. JSON includes per-symbol errors. Daily queries also support CSV, with errors on stderr. Add `--save` to archive daily rows to initialized storage, using `--data-dir` or `FINANCE_HOME`. Add `--extra tables` for XLSX or Parquet storage. Batch daily JSON accepts `--include-news` to return recent headlines alongside bars. Reference FX pairs such as `USD/ZAR` are available with the batch quote type. [Yahoo ticker news API](https://ranaroussi.github.io/yfinance/reference/api/yfinance.Ticker.get_news.html)
+
+`yf_query.py`, `market_batch.py`, the scheduled collector, and the bundled quote and history scripts use AKShare's Sina daily history when Yahoo returns a rate-limit error (HTTP 429 or `YFRateLimitError`) for a supported US or Hong Kong stock. Use `ak_query.py` to select Sina directly. Sina accepts plain US tickers such as `AAPL` and standard HKD tickers such as `0700.HK`. The fallback preserves the requested instrument and labels the source as `AKShare/stock_us_hist_sina` or `AKShare/stock_hk_hist_sina`. A Sina quote is the latest completed daily close with its session date. Headlines and other Yahoo stock formats use their existing providers. [AKShare changelog](https://github.com/akfamily/akshare/blob/main/docs/changelog.md)
 
 ## Bundled tools
 
@@ -29,7 +32,7 @@ Daily CSV columns are `date,open,high,low,close,adj_close,volume`. The end date 
 
 Use `--no-cache` for a one-off lookup without persistent provider caches. Otherwise, bundled quote caching uses `.cache/market-tracker/` in the command working directory. Both `finance.py track` and `market_watchlist.py` use the SQLite-backed watchlist. An old JSON watchlist can be previewed and imported through `finance.py track import-legacy`.
 
-For Yahoo symbols, `--save` writes completed daily bars to the initialized storage directory (`FINANCE_HOME` or `--data-dir`). Quote output still shows the latest quote, while its `archive` field identifies the completed bar saved. The history command keeps CSV on stdout. The archive stores Yahoo's `Close` with its split convention and does not use the distribution-adjusted `Adj Close` for valuation. Add `--extra tables` if the configured archive is XLSX or Parquet.
+For Yahoo symbols, `--save` writes completed daily bars to the initialized storage directory (`FINANCE_HOME` or `--data-dir`). Quote output shows the latest quote, and its `archive` field identifies the completed bar saved. The history command keeps CSV on stdout and reports a Sina fallback on stderr. Sina uses unadjusted bars and leaves `adj_close` blank. The archive stores Yahoo's `Close` with its split convention and does not use the distribution-adjusted `Adj Close` for valuation. Add `--extra tables` if the configured archive is XLSX or Parquet.
 
 ## Mainland China and gold through AKShare
 
@@ -45,6 +48,19 @@ uv run --locked --extra market python scripts/finance.py market news --instrumen
 The adapter uses `stock_zh_a_hist_em` for A-shares, `index_zh_daily_sina` for supported indices, `fund_etf_hist_em` for ETFs, and `spot_hist_sge` for `SGE:AU99.99`. Prices use the provider's unadjusted daily series. Index points, CNY per gram and share prices stay distinct. Treat stale sessions, holidays and missing symbols explicitly. Equity headline results from `stock_news_em` retain original titles and URLs; use exchange or issuer filings to verify material announcements. [AKShare](https://github.com/akfamily/akshare) · [CNINFO announcements](https://www.cninfo.com.cn/) · [SGE daily prices](https://www.sge.com.cn/sjzx/quotation_daily_new)
 
 Track BTC and ETH as market indicators by default. Their prices and volumes describe market behavior; stronger liquidity claims need additional evidence. Include crypto in an investment policy only after verifying applicable jurisdiction and channel and obtaining user risk acceptance, an explicit target and a cap.
+
+## Crypto spot and reference prices
+
+Use `market_batch.py` for the automatic source order. The bundled quote and history scripts and `scheduled --collect` also use this order for recognized crypto pairs. Use `yf_query.py` for an explicit Yahoo lookup.
+
+```sh
+uv run --locked --extra market python scripts/market_batch.py BTC-USDT ETH-USD --type quote
+uv run --locked --extra market python scripts/market_batch.py BTC-USDT ETH-USD --days 14 --format csv
+```
+
+The query tries `api.binance.com`, then `data-api.binance.vision`, Kraken, and CoinGecko. It preserves the requested quote currency. Use pairs such as `BTC-USD` and `BTC-USDT`, or qualify other pairs as `CRYPTO:BASE-QUOTE`. Results include their actual source. The endpoints read public data and use no exchange account credentials. [Binance public market data](https://developers.binance.com/en/docs/products/spot/rest-api) · [Kraken market data](https://docs.kraken.com/api-reference/market-data/get-ohlc-data)
+
+Exchange daily bars cover completed UTC days. JSON shows the number of rows and first and latest available sessions so callers can spot incomplete coverage. A provider may return only part of the requested window. Kraken limits retrieval to its latest 720 entries, including the forming bar. CoinGecko supports mapped coin IDs, can use a Demo key from `COINGECKO_DEMO_API_KEY`, and serves aggregate reference prices. Its historical data are recorded as midnight UTC observations for the preceding UTC day, with no exchange OHLC or trading volume. Compare the recorded source and basis before using these prices in analysis. [CoinGecko Demo historical API](https://docs.coingecko.com/demo/reference/coins-id-market-chart-range)
 
 ## Basic harness search fallback
 

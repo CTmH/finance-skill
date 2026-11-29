@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch daily Yahoo Finance historical prices as CSV."""
+"""Fetch daily historical prices as CSV."""
 
 import argparse
 import csv
@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import finance_akshare
+import finance_crypto
 import finance_market
 import finance_yahoo
 from finance_quote import parse_fx_pair
@@ -19,7 +20,7 @@ def main() -> None:
     parser.add_argument("symbol", help="Yahoo ticker (AAPL, ^GSPC, BTC-USD)")
     parser.add_argument("--days", type=int, default=30, help="calendar days to request, excluding today (Shanghai for mainland data, UTC otherwise)")
     parser.add_argument("--no-cache", action="store_true", help="use temporary provider state")
-    parser.add_argument("--save", action="store_true", help="archive completed Yahoo daily bars")
+    parser.add_argument("--save", action="store_true", help="archive completed daily bars")
     parser.add_argument("--data-dir", type=Path, default=data_home())
     args = parser.parse_args()
     symbol = args.symbol.strip().upper()
@@ -48,15 +49,32 @@ def main() -> None:
             home, file_format = finance_market.archive_config(args.data_dir)
         end = datetime.now(timezone.utc).date()
         start = end - timedelta(days=args.days)
-        history, metadata = finance_yahoo.daily_history(symbol, start.isoformat(), end.isoformat(),
-                                                        use_cache=not args.no_cache, metadata=args.save)
+        last_complete = (end - timedelta(days=1)).isoformat()
+        if finance_crypto.pair(symbol):
+            observations = finance_crypto.market_data(symbol, start.isoformat(), last_complete)
+            history = None
+        else:
+            try:
+                history, metadata = finance_yahoo.daily_history(symbol, start.isoformat(), end.isoformat(),
+                                                                use_cache=not args.no_cache, metadata=args.save)
+            except Exception as error:
+                observations = finance_yahoo.sina_daily_fallback(symbol, start.isoformat(), last_complete, error)
+                history = None
+        if history is None:
+            if args.save:
+                finance_market.ingest(home, observations, file_format)
+            print(f"Source: {observations[-1]['source']}", file=sys.stderr)
+            writer = csv.DictWriter(sys.stdout, fieldnames=list(finance_yahoo.CSV_COLUMNS.values()), extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(observations)
+            return
         if args.save:
             observations = finance_yahoo.archive_rows(symbol, history, metadata)
             if not observations:
                 raise ValueError(f"No completed Yahoo sessions available to archive for {symbol}")
             finance_market.ingest(home, observations, file_format)
     except Exception as error:
-        raise SystemExit(f"Yahoo Finance history failed for {symbol}: {error}") from error
+        raise SystemExit(f"History failed for {symbol}: {error}") from error
     history.to_csv(sys.stdout, index=False)
 
 

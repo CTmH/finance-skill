@@ -6,6 +6,7 @@ from decimal import Decimal
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
+import finance_akshare as ak
 from finance_market import market_row
 
 SOURCE = "Yahoo Finance via yfinance (unofficial; best-effort)"
@@ -38,6 +39,22 @@ def daily_history(symbol, start, end, *, use_cache=True, metadata=False, client=
     frame = frame.rename_axis("Date").reset_index()
     frame["Date"] = frame["Date"].dt.date
     return frame.reindex(columns=list(CSV_COLUMNS)).rename(columns=CSV_COLUMNS), info
+
+
+def sina_fallback(symbol, yahoo_error, fetch):
+    if ak.sina_symbol(symbol) is None:
+        raise yahoo_error
+    try:
+        from yfinance.exceptions import YFRateLimitError
+    except ImportError:
+        raise yahoo_error from None
+    response = getattr(yahoo_error, "response", None)
+    if not isinstance(yahoo_error, YFRateLimitError) and getattr(response, "status_code", None) != 429:
+        raise yahoo_error
+    try:
+        return fetch(ak.client())
+    except Exception as sina_error:
+        raise RuntimeError(f"Yahoo Finance rate limited {symbol}: {yahoo_error}; Sina fallback failed: {sina_error}") from sina_error
 
 
 def provider_time(value):
@@ -89,5 +106,15 @@ def archive_rows(symbol, frame, metadata, *, now=None):
 
 def daily_observations(symbol, since, until, *, use_cache=True, client=None):
     end = (date.fromisoformat(until) + timedelta(days=1)).isoformat()
-    frame, metadata = daily_history(symbol, since, end, use_cache=use_cache, metadata=True, client=client)
+    try:
+        frame, metadata = daily_history(symbol, since, end, use_cache=use_cache, metadata=True, client=client)
+    except Exception as error:
+        return sina_daily_fallback(symbol, since, until, error)
     return archive_rows(symbol, frame, metadata)
+
+
+def sina_daily_fallback(symbol, since, until, error):
+    observations = sina_fallback(symbol, error, lambda client: ak.sina_daily(client, symbol, since, until))
+    if not observations:
+        raise RuntimeError(f"Yahoo Finance rate limited {symbol}: {error}; Sina has no completed bars in the requested range") from error
+    return observations

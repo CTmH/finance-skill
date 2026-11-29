@@ -119,21 +119,28 @@ def fetch_fx(base: str, target: str, *, use_cache=True) -> Quote:
     )
 
 
+def quote_from_bars(symbol, bars) -> Quote:
+    if not bars:
+        raise RuntimeError(f"AKShare returned no daily data for {symbol}")
+    latest = bars[-1]
+    close = float(latest["close"])
+    previous = float(bars[-2]["close"]) if len(bars) > 1 else None
+    return Quote(
+        symbol, "stock", close, latest["currency"], None, latest["source"],
+        {"exchange": latest["market"], "price_date": latest["date"], "price_type": "daily_bar_close",
+         "unit": latest["unit"], "change_pct": (close / previous - 1) * 100 if previous and previous > 0 else None},
+    )
+
+
+def fetch_sina_quote(symbol, client) -> Quote:
+    return quote_from_bars(symbol, finance_akshare.sina_daily(client, symbol))
+
+
 def fetch_quote(symbol: str, *, use_cache=True, client=None) -> Quote:
     if finance_akshare.mainland(symbol):
         since, until = finance_akshare.window()
         ak = client if client is not None else finance_akshare.client()
-        bars = finance_akshare.daily(ak, symbol, since, until)
-        if not bars:
-            raise RuntimeError(f"AKShare returned no daily data for {symbol}")
-        latest = bars[-1]
-        close = float(latest["close"])
-        previous = float(bars[-2]["close"]) if len(bars) > 1 else None
-        return Quote(
-            symbol, "stock", close, latest["currency"], None, latest["source"],
-            {"exchange": latest["market"], "price_date": latest["date"], "price_type": "daily_bar_close",
-             "unit": latest["unit"], "change_pct": (close / previous - 1) * 100 if previous and previous > 0 else None},
-        )
+        return quote_from_bars(symbol, finance_akshare.daily(ak, symbol, since, until))
     cache_key = f"market_{symbol}"
     cached = _cache_get(cache_key, DEFAULT_TTL_SECONDS_STOCKS) if use_cache else None
     if cached is not None:
@@ -145,7 +152,10 @@ def fetch_quote(symbol: str, *, use_cache=True, client=None) -> Quote:
             history = ticker.history(period="5d", interval="1d", auto_adjust=False, actions=False, raise_errors=True)
             metadata = ticker.get_history_metadata()
     except Exception as error:
-        raise RuntimeError(f"Yahoo Finance quote failed for {symbol}: {error}") from error
+        try:
+            return finance_yahoo.sina_fallback(symbol, error, lambda ak: fetch_sina_quote(symbol, ak))
+        except Exception as provider_error:
+            raise RuntimeError(f"Could not fetch quote for {symbol}: {provider_error}") from provider_error
 
     closes = history["Close"].dropna()
     closes = closes[closes.map(math.isfinite)]
