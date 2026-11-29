@@ -219,7 +219,7 @@ def tick(db, home, settings, at):
         else:
             issues.append({"instrument": instrument, "status": "unsupported_market"})
     overrides = calendar_overrides(db)
-    due = []
+    due, wakes = [], []
     if fx_pairs:
         utc = at.astimezone(timezone.utc)
         slot = datetime.combine(utc.date(), time(17), timezone.utc)
@@ -228,9 +228,14 @@ def tick(db, home, settings, at):
         while slot.weekday() >= 5:
             slot -= timedelta(days=1)
         due.append(task_data("fx_daily", "FX", slot.date().isoformat(), fx_pairs, None, slot))
+        next_slot = slot + timedelta(days=1)
+        while next_slot.weekday() >= 5:
+            next_slot += timedelta(days=1)
+        wakes.append(next_slot)
     step = timedelta(minutes=settings["interval_minutes"])
     for place, selected in sorted(grouped.items()):
         day = at.astimezone(ZoneInfo(sessions.ZONES[place])).date()
+        wakes.extend(session_wakes(place, day, overrides, step, at))
         today = sessions.session(place, day, overrides)
         if today is None:
             issues.append({"market": place, "date": day.isoformat(), "status": "calendar_missing"})
@@ -252,12 +257,22 @@ def tick(db, home, settings, at):
     if instruments:
         width = settings["research_hours"] * 3600
         slot = datetime.fromtimestamp(int(at.timestamp()) // width * width, timezone.utc)
+        wakes.append(slot + timedelta(seconds=width))
         due.append(task_data("research", None, slot.date().isoformat(), instruments, None, slot,
                              slot + timedelta(seconds=width)))
 
     records = public_events(home)
     db.execute("BEGIN IMMEDIATE")
     event_alerts(db, records, instruments, settings, at)
+    if instruments:
+        lead = timedelta(hours=settings["event_hours"])
+        for event in records:
+            if (event["importance"] == "high" and event["verified_at"]
+                    and event["status"] in ("tentative", "confirmed", "rescheduled")
+                    and events.relevant(event, instruments, settings["topics"])):
+                start, _ = events.bounds(event)
+                if start and start - lead > at:
+                    wakes.append(start - lead)
     tasks = []
     for task in due:
         row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task["id"],)).fetchone()
@@ -265,11 +280,38 @@ def tick(db, home, settings, at):
             db.execute("INSERT INTO monitor_tasks(id,data) VALUES (?,?)", (task["id"], dump(task)))
         else:
             task = json.loads(row["data"])
-            if row["finished_at"] or not retry_ready(row["attempted_at"], task, at):
+            if row["finished_at"]:
                 continue
+        attempted = row["attempted_at"] if row else None
+        ready = retry_ready(attempted, task, at)
+        if task["kind"] in ("close", "fx_daily"):
+            anchor = at if ready else intraday.moment(attempted)
+            wakes.append(anchor + timedelta(minutes=30))
+        if not ready:
+            continue
         tasks.append(task)
+    next_wake = min((wake for wake in wakes if wake > at), default=None)
     return {"tasks": tasks, "issues": issues, "pending_alerts": pending(db, at, records, instruments),
-            "pending_evaluations": pending_evaluations(db, instruments, at)}
+            "pending_evaluations": pending_evaluations(db, instruments, at),
+            "next_wake_at": next_wake.astimezone(timezone.utc).isoformat() if next_wake else None}
+
+
+def session_wakes(market_code, today, overrides, step, at):
+    for offset in range(8):
+        session = sessions.session(market_code, today + timedelta(days=offset), overrides)
+        if not session or not session["close"]:
+            continue
+        closing = session["close"] + timedelta(minutes=10)
+        if closing > at:
+            yield closing
+        for index, (left, right) in enumerate(session["segments"]):
+            slot = left if at < left else left + ((at - left) // step + 1) * step
+            if slot < right:
+                yield slot
+            if index + 1 < len(session["segments"]) and right > at:
+                yield right
+        if offset:
+            break
 
 
 def calendar_overrides(db):

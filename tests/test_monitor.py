@@ -57,6 +57,7 @@ class MonitorTest(unittest.TestCase):
         at = utc("2026-11-29T18:00")
         state = self.jobs(at)
         self.assertEqual(state["issues"], [])
+        self.assertEqual(state["next_wake_at"], (at + timedelta(minutes=30)).isoformat())
         job, = [item for item in state["tasks"] if item["market"] == "FX"]
         self.assertEqual((job["kind"], job["session_date"]), ("fx_daily", "2026-11-27"))
         rate = monitor.market.market_row({
@@ -72,6 +73,16 @@ class MonitorTest(unittest.TestCase):
             self.assertEqual(result["status"], "collected" if rows else "partial")
         self.assertEqual(monitor.market.same_day(self.home, "csv", job["session_date"]), [rate])
         self.assertFalse(any(item["kind"] == "fx_daily" for item in self.jobs(at + timedelta(hours=1))["tasks"]))
+
+    def test_next_wake_uses_intraday_slots_and_early_close(self):
+        self.assertIsNone(self.jobs(utc("2026-11-27T17:32"))["next_wake_at"])
+        self.select(["AAPL"])
+        before_close = self.jobs(utc("2026-11-27T17:32"))
+        self.assertEqual(before_close["next_wake_at"], utc("2026-11-27T17:45").isoformat())
+        late = self.jobs(utc("2026-11-27T17:59"))
+        self.assertEqual(late["next_wake_at"], utc("2026-11-27T18:00").isoformat())
+        after_close = self.jobs(utc("2026-11-27T18:01"))
+        self.assertEqual(after_close["next_wake_at"], utc("2026-11-27T18:10").isoformat())
 
     def test_research_exposes_calendar_checks_even_when_feeds_fail(self):
         self.select(["SH:600000", "AAPL", "BTC-USDT"])
