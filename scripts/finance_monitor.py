@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,7 @@ import finance_portfolio as portfolio
 import finance_sessions as sessions
 import market_batch
 from finance_quote import parse_fx_pair
+from finance_reports import source_url
 from finance_store import connect, decimal, language, object_keys
 
 SCHEMA = """
@@ -41,7 +43,7 @@ CREATE TABLE IF NOT EXISTS monitor_alerts (
 """
 DEFAULTS = {"interval_minutes": 15, "close_bar_minutes": 5, "research_hours": 6, "event_days": 30, "event_hours": 24,
             "max_age_minutes": 10, "daily_lookback": 20, "instruments": [], "topics": [],
-            "crypto_alert_window": None}
+            "crypto_alert_window": None, "venues": {}, "data_sources": {}}
 
 
 def dump(value):
@@ -82,6 +84,20 @@ def configure(db, raw, confirm):
         raise ValueError("instruments must be an array")
     data["instruments"] = sorted({sessions.instrument_code(item) for item in data["instruments"]})
     data["topics"] = events.labels(data["topics"])
+    if not isinstance(data["venues"], dict) or not isinstance(data["data_sources"], dict):
+        raise ValueError("venues and data_sources must be objects")
+    for code, venue in data["venues"].items():
+        if not re.fullmatch(r"[A-Z][A-Z0-9]{1,11}", code) or code in {*sessions.ZONES, "FX"}:
+            raise ValueError("use a new uppercase exchange code")
+        object_keys(venue, {"timezone", "calendar_source", "unit"}, set())
+        ZoneInfo(venue["timezone"])
+        source_url(venue["calendar_source"])
+        if venue["unit"] not in ("gram", "troy_ounce", "unit", "share"):
+            raise ValueError("unsupported venue price unit")
+    data["data_sources"] = {sessions.instrument_code(code): source.strip()
+                            for code, source in data["data_sources"].items()}
+    if not all(data["data_sources"].values()):
+        raise ValueError("an external data source needs a nonempty source label")
     window = data["crypto_alert_window"]
     if window is not None:
         object_keys(window, {"timezone", "start", "end"}, set())
@@ -213,7 +229,7 @@ def tick(db, home, settings, at):
         if parse_fx_pair(instrument):
             fx_pairs.append(instrument)
             continue
-        place = sessions.market_for(instrument)
+        place = sessions.market_for(instrument, settings["venues"])
         if place:
             grouped.setdefault(place, []).append(instrument)
         else:
@@ -233,24 +249,35 @@ def tick(db, home, settings, at):
             next_slot += timedelta(days=1)
         wakes.append(next_slot)
     step = timedelta(minutes=settings["interval_minutes"])
+    venues = settings["venues"]
     for place, selected in sorted(grouped.items()):
-        day = at.astimezone(ZoneInfo(sessions.ZONES[place])).date()
-        wakes.extend(session_wakes(place, day, overrides, step, at))
-        today = sessions.session(place, day, overrides)
+        zone = sessions.zone_for(place, venues)
+        day = at.astimezone(zone).date()
+        wakes.extend(session_wakes(place, day, overrides, step, at, venues))
+        today = sessions.session(place, day, overrides, venues)
         if today is None:
             issues.append({"market": place, "date": day.isoformat(), "status": "calendar_missing"})
-        else:
-            for index, (left, right) in enumerate(today["segments"]):
+        for offset in range(8) if place == "SGE" or place in venues else range(1):
+            trading_day = day + timedelta(days=offset)
+            active = sessions.session(place, trading_day, overrides, venues) if offset else today
+            if not active or not active["segments"]:
+                continue
+            for index, (left, right) in enumerate(active["segments"]):
                 if left <= at < right:
                     slot = left + ((at - left) // step) * step
-                    due.append(task_data("intraday", place, day.isoformat(), selected, today, slot, min(right, slot + step)))
-                following = today["segments"][index + 1][0] if index + 1 < len(today["segments"]) else None
-                if following and right <= at < following:
-                    due.append(task_data("break", place, day.isoformat(), selected, today, right, following))
+                    due.append(task_data("intraday", place, trading_day.isoformat(), selected, active, slot, min(right, slot + step)))
+                following = active["segments"][index + 1][0] if index + 1 < len(active["segments"]) else None
+                if day_break(left, following, trading_day, zone) and right <= at < following:
+                    due.append(task_data("break", place, trading_day.isoformat(), selected, active, right, following))
+                elif following and not day_break(left, following, trading_day, zone):
+                    snapshot_at = right + timedelta(minutes=1)
+                    if snapshot_at <= at < following:
+                        due.append(task_data("segment_close", place, trading_day.isoformat(), selected,
+                                             {**active, "segments": [(left, right)]}, snapshot_at, following))
         # Recover the latest completed trading day after missed schedule calls or holidays.
         for offset in range(8):
             recent = day - timedelta(days=offset)
-            past = sessions.session(place, recent, overrides)
+            past = sessions.session(place, recent, overrides, venues)
             if past and past["close"] and past["close"] + timedelta(minutes=10) <= at:
                 due.append(task_data("close", place, recent.isoformat(), selected, past, past["close"] + timedelta(minutes=10)))
                 break
@@ -296,9 +323,11 @@ def tick(db, home, settings, at):
             "next_wake_at": next_wake.astimezone(timezone.utc).isoformat() if next_wake else None}
 
 
-def session_wakes(market_code, today, overrides, step, at):
+def session_wakes(market_code, today, overrides, step, at, venues=None):
+    zone = sessions.zone_for(market_code, venues)
     for offset in range(8):
-        session = sessions.session(market_code, today + timedelta(days=offset), overrides)
+        trading_day = today + timedelta(days=offset)
+        session = sessions.session(market_code, trading_day, overrides, venues)
         if not session or not session["close"]:
             continue
         closing = session["close"] + timedelta(minutes=10)
@@ -308,10 +337,19 @@ def session_wakes(market_code, today, overrides, step, at):
             slot = left if at < left else left + ((at - left) // step + 1) * step
             if slot < right:
                 yield slot
-            if index + 1 < len(session["segments"]) and right > at:
+            following = session["segments"][index + 1][0] if index + 1 < len(session["segments"]) else None
+            if day_break(left, following, trading_day, zone) and right > at:
                 yield right
+            elif following and not day_break(left, following, trading_day, zone):
+                snapshot_at = right + timedelta(minutes=1)
+                if at < snapshot_at < following:
+                    yield snapshot_at
         if offset:
             break
+
+
+def day_break(left, following, trading_day, zone):
+    return following is not None and left.astimezone(zone).date() == following.astimezone(zone).date() == trading_day
 
 
 def calendar_overrides(db):
@@ -320,7 +358,8 @@ def calendar_overrides(db):
 
 
 def import_calendar(db, raw, confirm):
-    entries = [sessions.override(item) for item in (raw if isinstance(raw, list) else [raw])]
+    venues = config(db)["venues"]
+    entries = [sessions.override(item, venues) for item in (raw if isinstance(raw, list) else [raw])]
     if confirm:
         db.executemany("INSERT OR REPLACE INTO monitor_session_overrides VALUES (?, ?, ?)",
                        [(row["market"], row["date"], dump(row)) for row in entries])
@@ -328,7 +367,8 @@ def import_calendar(db, raw, confirm):
 
 
 def source_key(row):
-    return row["source"], row["currency"], row["basis"], row["interval_minutes"], row["volume_unit"] or ""
+    return (row["source"], row["currency"], row["basis"], row["interval_minutes"], row["volume_unit"] or "",
+            row.get("data_kind") or "ohlcv", row["unit"])
 
 
 def retry_ready(attempted, task, at):
@@ -356,7 +396,8 @@ def candidate(db, home, file_format, instrument, selected_strategy, rows, qualit
     age = timedelta(minutes=settings["max_age_minutes"])
     if at - intraday.moment(latest["end_at"]) > age:
         return {"status": "stale", "latest": latest}
-    if not latest["volume"] or decimal(latest["volume"]) == 0:
+    price_only = latest.get("data_kind") == "price_point"
+    if not price_only and (not latest["volume"] or decimal(latest["volume"]) == 0):
         return {"status": "no_confirmed_trades", "latest": latest}
     prior = [row for row in rows if row["end_at"] < latest["end_at"] and source_key(row) == source_key(latest)]
     prior_session = datetime.fromisoformat(day).date()
@@ -368,15 +409,18 @@ def candidate(db, home, file_format, instrument, selected_strategy, rows, qualit
             prior = compatible + prior
             break
     daily_source = {"AKShare/stock_zh_a_hist_min_em": "AKShare/stock_zh_a_hist_em",
-                    "AKShare/fund_etf_hist_min_em": "AKShare/fund_etf_hist_em"}.get(latest["source"], latest["source"])
+                    "AKShare/fund_etf_hist_min_em": "AKShare/fund_etf_hist_em",
+                    intraday.SGE_POINTS: "AKShare/spot_hist_sge"}.get(latest["source"], latest["source"])
     daily = market.history(home, file_format, instrument=instrument, until=day, limit=settings["daily_lookback"] * 3)
     daily = [row for row in daily if row["date"] < day and row["currency"] == latest["currency"]
-             and row["basis"] == "raw" and row["source"] == daily_source][:settings["daily_lookback"]]
+             and row["basis"] == "raw" and row["unit"] == latest["unit"]
+             and row["source"] == daily_source][:settings["daily_lookback"]]
     if not prior and not daily:
         return {"status": "insufficient_history", "latest": latest}
     identifier = key("evaluation", instrument, selected_strategy["revision"], latest["end_at"])
     packet = {"id": identifier, "instrument": instrument, "strategy": selected_strategy, "latest": latest,
-              "intraday_coverage": quality, "intraday_history": prior[-120:], "daily_history": daily}
+              "intraday_coverage": quality, "intraday_history": prior[-120:], "daily_history": daily,
+              "price_only": price_only, "configured_source": settings["data_sources"].get(instrument, "builtin")}
     expiry = min(expires, intraday.moment(latest["end_at"]) + age)
     if expiry <= at:
         return {"status": "stale", "latest": latest}
@@ -389,7 +433,7 @@ def candidate(db, home, file_format, instrument, selected_strategy, rows, qualit
 
 
 def decide(db, identifier, raw, settings, records, at):
-    object_keys(raw, {"status", "reason"}, {"evidence"})
+    object_keys(raw, {"status", "reason"}, {"evidence", "required_fields"})
     status = raw["status"]
     if status not in ("met", "not_met", "insufficient_evidence") or not raw["reason"].strip():
         raise ValueError("provide an evaluation status and explanation")
@@ -407,7 +451,10 @@ def decide(db, identifier, raw, settings, records, at):
         raise ValueError("instrument is no longer monitored")
     latest = packet["latest"]
     place = latest["market"]
-    session = sessions.session(place, at.astimezone(ZoneInfo(sessions.ZONES[place])).date(), calendar_overrides(db))
+    chosen_source = settings["data_sources"].get(row["instrument"], "builtin")
+    if chosen_source != packet.get("configured_source", "builtin"):
+        raise ValueError("the instrument's data source has changed")
+    session = sessions.session(place, datetime.fromisoformat(latest["date"]).date(), calendar_overrides(db), settings["venues"])
     if not session or not any(left <= at < right for left, right in session["segments"]):
         raise ValueError("market is no longer in a monitored session")
     if place == "CRYPTO" and not crypto_alert_allowed(settings, at):
@@ -421,6 +468,8 @@ def decide(db, identifier, raw, settings, records, at):
         raise ValueError("evidence must reference a supplied bar end timestamp or daily date")
     if status == "met" and (row["bar_end"] not in evidence or not set(evidence) - {row["bar_end"]}):
         raise ValueError("a trade review needs current and historical evidence")
+    if status == "met" and packet.get("price_only") and raw.get("required_fields") != ["close"]:
+        raise ValueError("price-only inputs require required_fields ['close']; use insufficient_evidence for other fields")
     previous = db.execute("""SELECT bar_end,result FROM monitor_evaluations WHERE instrument=? AND revision=?
                             AND result IS NOT NULL AND json_extract(result,'$.status')!='insufficient_evidence'
                             ORDER BY bar_end DESC LIMIT 1""", (row["instrument"], row["revision"])).fetchone()
@@ -488,7 +537,8 @@ def collect_task(db, home, storage, settings, task_id, at):
             result = collect_daily_fx(home, storage["market_format"], task)
         else:
             result = collect_prices(db, home, storage, settings, task, at)
-        finished = at.isoformat() if task["kind"] in ("intraday", "fx_daily") and result["status"] == "collected" else None
+        finished = (at.isoformat() if task["kind"] in ("intraday", "fx_daily", "segment_close")
+                    and result["status"] == "collected" else None)
         db.execute("UPDATE monitor_tasks SET attempted_at=?, result=?, finished_at=? WHERE id=?",
                    (at.isoformat(), dump(result), finished, task_id))
         db.commit()
@@ -530,7 +580,7 @@ def run_research(db, home, settings, task, at):
     return {"status": "awaiting_research", "coverage": coverage, "event_updates": collected,
             "sources": events.SOURCE_GROUPS, "topics": settings["topics"],
             "upcoming": task_events(records, task, settings, at),
-            "calendar_review": sessions.next_trading_days(task["instruments"], at, calendar_overrides(db)),
+            "calendar_review": sessions.next_trading_days(task["instruments"], at, calendar_overrides(db), settings["venues"]),
             "event_review": {"from_utc": at.isoformat(),
                              "through_utc": (at + timedelta(days=settings["event_days"])).isoformat(),
                              "kinds": ["central_bank", "policy", "election", "earnings", "company", "economic_release"]}}
@@ -545,7 +595,7 @@ def collect_prices(db, home, storage, settings, task, at):
     kind, place, day = task["kind"], task["market"], task["session_date"]
     segments = [(intraday.moment(left), intraday.moment(right)) for left, right in task["segments"]]
     if kind == "break":
-        segments = segments[:1]
+        segments = [(left, right) for left, right in segments if right <= intraday.moment(task["due_at"])]
     end = min(at, segments[-1][1]) if segments else at
     requested = settings["close_bar_minutes"] if kind == "close" else 5
     observations = []
@@ -559,10 +609,17 @@ def collect_prices(db, home, storage, settings, task, at):
         if kind == "intraday" and (halts := events.halts(records, instrument, at, at)):
             observations.append({"instrument": instrument, "status": "halted", "halts": halts})
             continue
-        rows, quality, failures = intraday.collect_bars(instrument, place, day, segments, end, backfill=kind == "close")
+        provider = settings["data_sources"].get(instrument, "builtin")
+        if provider == "builtin" and place not in settings["venues"]:
+            rows, quality, failures = intraday.collect_bars(instrument, place, day, segments, end, backfill=kind == "close")
+        else:
+            rows, quality = [], intraday.coverage([], segments, end, requested)
+            failures = [] if provider != "builtin" else [{"source": "external", "status": "source_not_configured"}]
         stored = intraday.archive_bars(home, storage["market_format"], instrument, day, rows)
         candidates = {}
         for row in stored:
+            if provider != "builtin" and row["source"] != provider:
+                continue
             start_at, end_at = intraday.moment(row["start_at"]), intraday.moment(row["end_at"])
             size = timedelta(minutes=int(row["interval_minutes"]))
             if end_at <= end and any(
@@ -573,7 +630,7 @@ def collect_prices(db, home, storage, settings, task, at):
         if kind == "close":
             rollups = {}
             for series in sorted(candidates.values(), key=lambda items: int(items[0]["interval_minutes"]), reverse=True):
-                if int(series[0]["interval_minutes"]) < requested:
+                if series[0].get("data_kind") != "price_point" and int(series[0]["interval_minutes"]) < requested:
                     for row in intraday.aggregate_bars(series, segments, end, requested):
                         rollups[source_key(row), row["start_at"]] = row
             for (identity, start_at), row in rollups.items():
@@ -606,13 +663,15 @@ def collect_prices(db, home, storage, settings, task, at):
         if rows:
             last = rows[-1]
             observed["latest"] = last
-            observed["session_summary"] = {
-                "source": last["source"], "currency": last["currency"], "open": rows[0]["open"],
-                "high": max((item["high"] for item in rows), key=decimal),
-                "low": min((item["low"] for item in rows), key=decimal), "close": last["close"],
-                **{name: str(sum(decimal(item[name]) for item in rows)) if all(item[name] for item in rows) else None
-                   for name in ("volume", "turnover", "trade_count")},
-            }
+            summary = {"source": last["source"], "currency": last["currency"], "close": last["close"]}
+            if last.get("data_kind") == "price_point":
+                summary.update(data_kind="price_point", first_price=rows[0]["close"], last_price=last["close"])
+            else:
+                summary.update(open=rows[0]["open"], high=max((item["high"] for item in rows), key=decimal),
+                               low=min((item["low"] for item in rows), key=decimal))
+                summary.update({name: str(sum(decimal(item[name]) for item in rows)) if all(item[name] for item in rows) else None
+                                for name in ("volume", "turnover", "trade_count")})
+            observed["session_summary"] = summary
         observed["status"] = ("available" if not quality["missing"] else "partial") if rows else (
             "source_error" if any(item["status"] == "source_error" for item in failures) else "no_data"
         )
@@ -634,19 +693,24 @@ def collect_prices(db, home, storage, settings, task, at):
             observed["strategy_status"] = opt.pop("status")
             observed.update(opt)
         return {"status": "collected", "observations": observations}
+    if kind == "segment_close":
+        return {"status": "collected", "observations": observations}
 
     daily = []
     day_errors = []
+    builtin = [code for code in task["instruments"] if place not in settings["venues"]
+               and settings["data_sources"].get(code, "builtin") == "builtin"]
     if kind == "close":
-        batches = market_batch.collect(task["instruments"], "daily", day, day)
+        batches = market_batch.collect(builtin, "daily", day, day)
         for batch in batches.values():
             daily.extend(item for item in batch["observations"] if item["date"] == day)
             day_errors.extend(batch["errors"])
         if daily:
             market.ingest(home, daily, storage["market_format"])
         daily = [item for item in market.same_day(home, storage["market_format"], day)
-                 if item["instrument"] in task["instruments"]]
-    news = market_batch.collect(task["instruments"], "news", day, day)
+                 if item["instrument"] in task["instruments"] and
+                 (item["instrument"] in builtin or item["source"] == settings["data_sources"].get(item["instrument"]))]
+    news = market_batch.collect(builtin if place != "SGE" else [], "news", day, day)
     headlines = [item for part in news.values() for item in part["headlines"]]
     news_errors = [item for part in news.values() for item in part["errors"]]
     lower = segments[0][0].isoformat() if segments else f"{day}T00:00:00+00:00"
@@ -680,7 +744,7 @@ def finish_task(db, task_id, raw, at):
 
     db.execute("BEGIN IMMEDIATE")
     row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task_id,)).fetchone()
-    if not row or not row["result"] or json.loads(row["data"])["kind"] in ("intraday", "fx_daily"):
+    if not row or not row["result"] or json.loads(row["data"])["kind"] in ("intraday", "fx_daily", "segment_close"):
         raise ValueError("collect the research or session task before finishing it")
     task, result = json.loads(row["data"]), json.loads(row["result"])
     prior = result.get("brief")

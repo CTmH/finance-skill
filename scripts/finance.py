@@ -204,7 +204,7 @@ def run_monitor(args, home, db, storage):
                                         finance_sessions.instrument_code(args.instrument), iso_date(args.date))
     if action == "ingest-bars":
         return finance_intraday.import_bars(home, storage["market_format"], read_records(args.input),
-                                            monitor.calendar_overrides(db), now)
+                                            monitor.calendar_overrides(db), now, settings["venues"])
     if action == "alerts":
         return monitor.pending(db, now, monitor.public_events(home), monitor.active_instruments(db, settings))
     matched = db.execute("UPDATE monitor_alerts SET acknowledged_at=coalesce(acknowledged_at,?) WHERE id=?",

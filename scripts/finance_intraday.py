@@ -13,8 +13,10 @@ from finance_reports import source_url
 from finance_sessions import ZONES, instrument_code, market_for, session
 from finance_store import decimal, iso_date, object_keys, timestamp
 
-BAR_FIELDS = FIELDS + ("start_at", "end_at", "interval_minutes", "turnover", "trade_count")
+BAR_FIELDS = FIELDS + ("start_at", "end_at", "interval_minutes", "turnover", "trade_count", "data_kind")
 PRICE_KEYS = ("open", "high", "low", "close", "volume")
+SGE_GRAPH = "https://www.sge.com.cn/graph/quotations"
+SGE_POINTS = "SGE minute price points"
 
 
 def validate_interval(minutes):
@@ -27,10 +29,11 @@ def moment(value):
     return datetime.fromisoformat(timestamp(value))
 
 
-def bar(instrument, market, day, start, minutes, currency, source, fields, *, end=None):
+def bar(instrument, market, day, start, minutes, currency, source, fields, *, end=None, unit=None):
     end = end or (start + timedelta(minutes=minutes))
     row = market_row({"instrument": instrument, "market": market, "date": day, "currency": currency,
-                      "unit": "coin" if market == "CRYPTO" else "share", "basis": "raw", "source": source,
+                      "unit": unit or {"CRYPTO": "coin", "SGE": "gram"}.get(market, "share"),
+                      "basis": "raw", "source": source,
                       **{key: fields.get(key) for key in (*PRICE_KEYS, "volume_unit")}})
     if any(not row[key] or decimal(row[key]) <= 0 for key in PRICE_KEYS[:4]):
         raise ValueError("bar requires positive OHLC prices")
@@ -45,7 +48,43 @@ def bar(instrument, market, day, start, minutes, currency, source, fields, *, en
             raise ValueError(f"invalid {key}")
         activity[key] = str(number) if number is not None else ""
     return {**row, "start_at": start.isoformat(), "end_at": end.isoformat(),
-            "interval_minutes": str(minutes), **activity}
+            "interval_minutes": str(minutes), "data_kind": "ohlcv", **activity}
+
+
+def sge_points(instrument, day, segments, until):
+    import requests
+
+    zone = ZoneInfo(ZONES["SGE"])
+    response = requests.get(SGE_GRAPH, params={"instid": "Au99.99"}, timeout=(4, 10), headers={
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": "https://www.sge.com.cn/", "Origin": "https://www.sge.com.cn",
+        "X-Requested-With": "XMLHttpRequest", "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    })
+    response.raise_for_status()
+    payload = response.json()
+    if payload["heyue"].upper() != instrument.split(":")[-1] or len(payload["times"]) != len(payload["data"]):
+        raise ValueError("unexpected SGE instrument or time series shape")
+    updated = datetime.strptime(payload["delaystr"], "%Y年%m月%d日 %H:%M:%S").replace(tzinfo=zone)
+    if updated > until:
+        raise ValueError("SGE feed update is later than the requested cutoff")
+    minute = timedelta(minutes=1)
+    for left, right in segments:
+        if not left <= updated <= right:
+            continue
+        by_time = {moment(end).astimezone(zone).strftime("%H:%M"): (start, end)
+                   for start, end in intervals([(left, right)], 1, updated)}
+        for clock, value in zip(payload["times"], payload["data"]):
+            if clock not in by_time or value in ("", "-", "--", None) or decimal(value) <= 0:
+                continue
+            start, end = by_time[clock]
+            if moment(end) - moment(start) != minute:
+                continue
+            row = market_row({"instrument": instrument, "market": "SGE", "date": day, "currency": "CNY",
+                              "unit": "gram", "basis": "raw", "source": SGE_POINTS, "close": value,
+                              "observed_at": updated.isoformat(), "source_url": SGE_GRAPH})
+            yield {**row, "start_at": start, "end_at": end, "interval_minutes": "1",
+                   "turnover": "", "trade_count": "", "data_kind": "price_point"}
 
 
 def ak_bars(instrument, market, day, segments, until, minutes):
@@ -168,6 +207,13 @@ def aggregate_bars(rows, segments, until, minutes):
 
 
 def collect_bars(instrument, market, day, segments, until, *, backfill=False):
+    if market == "SGE":
+        try:
+            rows = list(sge_points(instrument, day, segments, until))
+            failures = [] if rows else [{"source": SGE_POINTS, "status": "no_data"}]
+        except Exception as error:
+            rows, failures = [], [{"source": SGE_POINTS, "status": "source_error", "error": str(error)}]
+        return rows, coverage(rows, segments, until, 1), failures
     best, best_quality, failures = [], None, []
     for minutes in (5, 15, 30) if backfill else (5,):
         if market == "CRYPTO":
@@ -218,25 +264,30 @@ def history(home, file_format, instrument, day):
     return sorted(table_read(path), key=lambda row: (row["start_at"], row["source"])) if path.is_file() else []
 
 
-def import_bars(home, file_format, records, overrides, at):
+def import_bars(home, file_format, records, overrides, at, venues=None):
     groups = defaultdict(list)
     required = {"instrument", "date", "start_at", "end_at", "interval_minutes", "currency", "source",
                 "source_url", "open", "high", "low", "close"}
     for raw in records:
-        object_keys(raw, required, {"volume", "volume_unit", "turnover", "trade_count"})
+        object_keys(raw, required, {"volume", "volume_unit", "turnover", "trade_count", "unit"})
         instrument = instrument_code(raw["instrument"])
-        place = market_for(instrument)
+        place = market_for(instrument, venues)
         if place is None:
             raise ValueError("minute bars require a supported instrument")
         day = iso_date(raw["date"])
-        window = session(place, date.fromisoformat(day), overrides)
+        window = session(place, date.fromisoformat(day), overrides, venues)
         opening, closing = moment(raw["start_at"]), moment(raw["end_at"])
-        minutes = validate_interval(raw["interval_minutes"])
+        minutes = raw["interval_minutes"]
+        if type(minutes) is not int or minutes != 1:
+            minutes = validate_interval(minutes)
         if not window or closing > at or (opening.isoformat(), closing.isoformat()) not in intervals(
             window["segments"], minutes, at,
         ):
             raise ValueError("imported bar must match a completed regular-session interval")
-        row = bar(instrument, place, day, opening, minutes, raw["currency"], raw["source"], raw, end=closing)
+        unit = raw.get("unit") or (venues or {}).get(place, {}).get("unit")
+        if place == "SGE" and (unit not in (None, "gram") or raw["currency"].upper() != "CNY"):
+            raise ValueError("SGE Au99.99 must be quoted in CNY per gram")
+        row = bar(instrument, place, day, opening, minutes, raw["currency"], raw["source"], raw, end=closing, unit=unit)
         row["source_url"] = source_url(raw["source_url"])
         groups[instrument, day].append(row)
     for (instrument, day), rows in groups.items():

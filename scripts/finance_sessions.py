@@ -59,11 +59,14 @@ def instrument_code(value):
     return value.strip().upper()
 
 
-def market_for(instrument):
+def market_for(instrument, venues=None):
     if parse_fx_pair(instrument):
         return None
     if finance_crypto.pair(instrument):
         return "CRYPTO"
+    prefix, _, contract = instrument.partition(":")
+    if contract and prefix in (venues or {}):
+        return prefix
     if re.fullmatch(r"(?:SH|SZ|BJ):[0-9]{6}", instrument):
         return instrument[:2]
     if instrument == "SGE:AU99.99":
@@ -75,13 +78,37 @@ def market_for(instrument):
     return None
 
 
-def override(raw):
-    object_keys(raw, {"market", "date", "segments", "source"}, {"final_close", "verified_at"})
+def zone_for(market, venues=None):
+    return ZoneInfo(venues[market]["timezone"] if market in (venues or {}) else ZONES[market])
+
+
+def override(raw, venues=None):
+    object_keys(raw, {"market", "date", "segments", "source"}, {"final_close", "verified_at", "windows"})
     market = raw["market"]
-    if market not in OFFICIAL_CALENDAR_SOURCES:
-        raise ValueError("calendar overrides support SH, SZ, BJ, HK, US and SGE")
+    if market not in OFFICIAL_CALENDAR_SOURCES and market not in (venues or {}):
+        raise ValueError("market needs a built-in or configured exchange calendar")
     day = iso_date(raw["date"])
     segments = raw["segments"]
+    if "windows" in raw:
+        if segments or raw.get("final_close") or not isinstance(raw["windows"], list):
+            raise ValueError("absolute windows require empty segments and no final_close")
+        windows = []
+        zone = zone_for(market, venues)
+        for entry in raw["windows"]:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise ValueError("windows must be [start, end] timestamp pairs")
+            left, right = (timestamp(value) for value in entry)
+            if left >= right or windows and windows[-1][1] > left:
+                raise ValueError("windows must be ordered, nonoverlapping and nonempty")
+            windows.append([left, right])
+        if windows:
+            first = datetime.fromisoformat(windows[0][0]).astimezone(zone).date()
+            last = datetime.fromisoformat(windows[-1][1]).astimezone(zone).date()
+            if last.isoformat() != day or first < last - timedelta(days=7):
+                raise ValueError("windows must end on the exchange trading date and begin within the previous seven days")
+        segments = []
+    elif market in (venues or {}):
+        raise ValueError("configured venues require absolute windows")
     if not isinstance(segments, list):
         raise ValueError("segments must be an array of [open, close] pairs")
     previous = ""
@@ -104,7 +131,8 @@ def override(raw):
         raise ValueError("final_close must follow the last segment")
     return {"market": market, "date": day, "segments": segments,
             "final_close": final, "source": source_url(raw["source"]),
-            "verified_at": timestamp(raw["verified_at"]) if raw.get("verified_at") else None}
+            "verified_at": timestamp(raw["verified_at"]) if raw.get("verified_at") else None,
+            **({"windows": windows} if "windows" in raw else {})}
 
 
 def clock(value):
@@ -113,8 +141,8 @@ def clock(value):
     return time.fromisoformat(value)
 
 
-def session(market, day, overrides):
-    zone = ZoneInfo(ZONES[market])
+def session(market, day, overrides, venues=None):
+    zone = zone_for(market, venues)
 
     def boundary(value):
         return datetime.combine(day, clock(value), zone).astimezone(timezone.utc)
@@ -125,6 +153,9 @@ def session(market, day, overrides):
                 "source": "https://developers.binance.com/en/docs/products/spot/rest-api/market-data-endpoints"}
     custom = overrides.get((market, day.isoformat()))
     if custom is not None:
+        if "windows" in custom:
+            intervals = [tuple(datetime.fromisoformat(value) for value in window) for window in custom["windows"]]
+            return {"segments": intervals, "close": intervals[-1][1] if intervals else None, "source": custom["source"]}
         hours, final, source = custom["segments"], custom["final_close"], custom["source"]
     else:
         calendar = CALENDARS.get((market, day.year))
@@ -136,12 +167,22 @@ def session(market, day, overrides):
         if day.weekday() >= 5 or short in holidays.split():
             hours = []
         elif market == "SGE":
-            hours, final = [], "15:30"
+            hours = [("09:00", "15:30")]
         elif short in early:
             hours = [(HOURS[market][0][0], early[short])]
         else:
             hours = HOURS[market]
     segments = [(boundary(start), boundary(end)) for start, end in hours]
+    if market == "SGE" and segments and custom is None:
+        previous = day - timedelta(days=3 if day.weekday() == 0 else 1)
+        prior_calendar = CALENDARS.get((market, previous.year))
+        override_prior = overrides.get((market, previous.isoformat()))
+        prior_open = (bool(override_prior["segments"] or override_prior["final_close"] or override_prior.get("windows"))
+                      if override_prior else prior_calendar and previous.strftime("%m-%d") not in prior_calendar[0].split())
+        if prior_open:
+            left = datetime.combine(previous, time(20), zone).astimezone(timezone.utc)
+            right = datetime.combine(previous + timedelta(days=1), time(2, 30), zone).astimezone(timezone.utc)
+            segments.insert(0, (left, right))
     close = segments[-1][1] if segments else None
     if final:
         close = boundary(final)
@@ -150,21 +191,22 @@ def session(market, day, overrides):
     return {"segments": segments, "close": close, "source": source}
 
 
-def next_trading_days(instruments, at, overrides):
+def next_trading_days(instruments, at, overrides, venues=None):
     result = []
-    for market in sorted({market_for(instrument) for instrument in instruments} - {None}):
-        zone = ZoneInfo(ZONES[market])
+    for market in sorted({market_for(instrument, venues) for instrument in instruments} - {None}):
+        zone = zone_for(market, venues)
         local_day = at.astimezone(zone).date()
-        check = {"market": market, "timezone": ZONES[market], "after_date": local_day.isoformat()}
+        check = {"market": market, "timezone": zone.key, "after_date": local_day.isoformat()}
         if market == "CRYPTO":
             result.append({**check, "status": "continuous"})
             continue
-        check.update(status="needs_verification", official_sources=OFFICIAL_CALENDAR_SOURCES[market])
+        sources = OFFICIAL_CALENDAR_SOURCES.get(market) or [venues[market]["calendar_source"]]
+        check.update(status="needs_verification", official_sources=sources)
         for offset in range(1, 32):
             day = local_day + timedelta(days=offset)
-            current = session(market, day, overrides)
+            current = session(market, day, overrides, venues)
             if current is None:
-                if day.weekday() >= 5:
+                if day.weekday() >= 5 and market in OFFICIAL_CALENDAR_SOURCES:
                     continue
                 check["first_uncovered_date"] = day.isoformat()
                 break

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import finance_events as events
@@ -83,6 +83,79 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(late["next_wake_at"], utc("2026-11-27T18:00").isoformat())
         after_close = self.jobs(utc("2026-11-27T18:01"))
         self.assertEqual(after_close["next_wake_at"], utc("2026-11-27T18:10").isoformat())
+
+    def test_sge_night_is_part_of_monday_and_holidays_remove_night(self):
+        regular = sessions.session("SGE", date(2026, 11, 30), {})
+        self.assertEqual(regular["segments"], [
+            (utc("2026-11-27T12:00"), utc("2026-11-27T18:30")),
+            (utc("2026-11-30T01:00"), utc("2026-11-30T07:30")),
+        ])
+        reopened = sessions.session("SGE", date(2026, 10, 8), {})
+        self.assertEqual(reopened["segments"], [(utc("2026-10-08T01:00"), utc("2026-10-08T07:30"))])
+        self.assertEqual(sessions.session("SGE", date(2026, 10, 1), {})["segments"], [])
+        self.select(["SGE:AU99.99"])
+        self.assertFalse(any(job["kind"] == "intraday" for job in self.jobs(utc("2026-09-30T12:05"))["tasks"]))
+        self.assertTrue(any(job["kind"] == "intraday" for job in self.jobs(utc("2026-11-30T04:15"))["tasks"]))
+        midnight = utc("2026-11-27T16:07")
+        night = next(job for job in self.jobs(midnight)["tasks"] if job["kind"] == "intraday")
+        self.assertEqual(night["session_date"], "2026-11-30")
+        end_snapshot = next(job for job in self.jobs(utc("2026-11-27T18:31"))["tasks"]
+                            if job["kind"] == "segment_close")
+        self.assertEqual((end_snapshot["session_date"], len(end_snapshot["segments"])), ("2026-11-30", 1))
+
+        response = Mock()
+        response.json.return_value = {
+            "heyue": "Au99.99", "times": ["23:59", "00:00", "00:06", "00:07", "09:00"],
+            "data": ["770", "771", "772", "999", "999"], "delaystr": "2026年11月28日 00:06:57",
+        }
+        with connect(self.home) as db:
+            monitor.change_strategy(db, "SGE:AU99.99", {"body": "Check whether price rose above 771."},
+                                    "en", midnight, confirm=True)
+        with patch("requests.get", return_value=response), connect(self.home) as db:
+            result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), night["id"], midnight)
+        packet = result["observations"][0]["evaluation"]
+        self.assertTrue(packet["price_only"])
+        self.assertEqual(packet["latest"]["close"], "772")
+        self.assertEqual([row["close"] for row in packet["intraday_history"]], ["770", "771"])
+        self.assertEqual(packet["latest"]["volume"], "")
+        self.assertEqual(packet["latest"]["high"], "")
+        evidence = [packet["intraday_history"][-1]["end_at"], packet["latest"]["end_at"]]
+        with connect(self.home) as db:
+            with self.assertRaisesRegex(ValueError, "price-only inputs"):
+                monitor.decide(db, packet["id"], {"status": "met", "reason": "Volume increased", "evidence": evidence,
+                               "required_fields": ["close", "volume"]}, monitor.config(db), [], midnight)
+            db.rollback()
+            result = monitor.decide(db, packet["id"], {"status": "met", "reason": "Price crossed 771",
+                                    "evidence": evidence, "required_fields": ["close"]},
+                                    monitor.config(db), [], midnight)
+            self.assertIn("alert_id", result)
+
+    def test_custom_gold_venue_uses_selected_imported_feed(self):
+        at = utc("2026-11-30T10:16")
+        with connect(self.home) as db:
+            db.executescript(monitor.SCHEMA)
+            monitor.configure(db, {
+                "instruments": ["METALS:GOLD"],
+                "venues": {"METALS": {"timezone": "UTC", "calendar_source": "https://example.org/calendar",
+                                      "unit": "troy_ounce"}},
+                "data_sources": {"METALS:GOLD": "Licensed Feed"},
+            }, True)
+            monitor.import_calendar(db, {
+                "market": "METALS", "date": "2026-11-30", "source": "https://example.org/calendar", "segments": [],
+                "windows": [["2026-11-30T09:00:00+00:00", "2026-11-30T16:00:00+00:00"]],
+            }, True)
+            bars.import_bars(self.home, "csv", [{
+                "instrument": "METALS:GOLD", "date": "2026-11-30", "start_at": "2026-11-30T10:10:00+00:00",
+                "end_at": "2026-11-30T10:15:00+00:00", "interval_minutes": 5, "currency": "USD",
+                "source": "Licensed Feed", "source_url": "https://example.org/feed",
+                "open": "20", "high": "22", "low": "19", "close": "21", "volume": "100",
+            }], monitor.calendar_overrides(db), at, monitor.config(db)["venues"])
+        task = next(item for item in self.jobs(at)["tasks"] if item["kind"] == "intraday")
+        with patch.object(bars, "collect_bars") as network, connect(self.home) as db:
+            result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], at)
+        network.assert_not_called()
+        row = result["observations"][0]["latest"]
+        self.assertEqual((row["market"], row["unit"], row["source"]), ("METALS", "troy_ounce", "Licensed Feed"))
 
     def test_research_exposes_calendar_checks_even_when_feeds_fail(self):
         self.select(["SH:600000", "AAPL", "BTC-USDT"])
