@@ -106,7 +106,10 @@ def parser():
 
 def add_monitor_commands(commands):
     jobs = commands.add_parser("monitor").add_subparsers(dest="action", required=True)
-    jobs.add_parser("tick")
+    tick = jobs.add_parser("tick")
+    tick.add_argument("--mode", choices=("trading", "research"), required=True)
+    tick.add_argument("--market")
+    tick.add_argument("--session-date", type=iso_date)
     jobs.add_parser("config")
     for name in ("configure", "calendar-import"):
         job = jobs.add_parser(name)
@@ -186,7 +189,7 @@ def run_monitor(args, home, db, storage):
     if action == "calendar-import":
         return monitor.import_calendar(db, read_json(args.input), args.confirm)
     if action == "tick":
-        return monitor.tick(db, home, settings, now)
+        return monitor.tick(db, home, settings, now, mode=args.mode, venue=args.market, session_date=args.session_date)
     if action == "collect":
         return monitor.collect_task(db, home, storage, settings, args.task, now)
     if action == "finish":

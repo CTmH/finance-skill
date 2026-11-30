@@ -1,8 +1,10 @@
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -24,10 +26,10 @@ class MonitorTest(unittest.TestCase):
         self.home = Path(directory.name) / "finance"
         initialize(self.home, "en", "csv")
 
-    def jobs(self, at):
+    def jobs(self, at, **scope):
         with connect(self.home) as db:
             db.executescript(monitor.SCHEMA)
-            return monitor.tick(db, self.home, monitor.config(db), at)
+            return monitor.tick(db, self.home, monitor.config(db), at, **scope)
 
     def select(self, instruments):
         with connect(self.home) as db:
@@ -42,21 +44,142 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(sessions.session("US", date(2026, 7, 2), {})["segments"][0][0], utc("2026-07-02T13:30"))
         self.assertEqual(sessions.session("US", date(2026, 11, 25), {})["segments"][0][0], utc("2026-11-25T14:30"))
         self.select(["SH:600000", "0700.HK", "AAPL", "BTC-USDT"])
-        snapshot = self.jobs(utc("2026-11-27T03:45"))
-        kinds = {(task["market"], task["kind"]) for task in snapshot["tasks"]}
-        self.assertTrue({("SH", "break"), ("HK", "intraday"), ("CRYPTO", "intraday")} <= kinds)
-        self.assertNotIn((None, "research"), kinds)
-        later = self.jobs(utc("2026-11-28T00:11"))
-        closed = {task["market"]: task["session_date"] for task in later["tasks"] if task["kind"] == "close"}
-        self.assertEqual(closed["CRYPTO"], "2026-11-27")
-        self.assertEqual(closed["US"], "2026-11-27")
-        self.assertEqual(later["issues"], [])
+        at = utc("2026-11-27T03:45")
+        for market, kind in (("SH", "break"), ("HK", "intraday"), ("CRYPTO", "intraday")):
+            scope = {"session_date": "2026-11-27"} if market != "CRYPTO" else {}
+            task, = [item for item in self.jobs(at, mode="trading", venue=market, **scope)["tasks"]
+                     if item["kind"] == kind]
+            self.assertEqual((task["market"], task["kind"]), (market, kind))
+        later = self.jobs(utc("2026-11-28T00:00"), mode="trading", venue="CRYPTO")
+        close, = [item for item in later["tasks"] if item["kind"] == "close"]
+        self.assertEqual(close["session_date"], "2026-11-27")
+
+    def test_trading_jobs_are_pinned_and_stop_after_saved_close(self):
+        self.select(["SH:600000", "0700.HK", "AAPL"])
+        scope = {"mode": "trading", "venue": "SH", "session_date": "2026-11-30"}
+        self.assertEqual(self.jobs(utc("2026-11-30T01:20"), **scope)["tasks"], [])
+        lunch = self.jobs(utc("2026-11-30T03:32"), **scope)
+        self.assertEqual([(item["kind"], item["market"]) for item in lunch["tasks"]], [("break", "SH")])
+        at = utc("2026-11-30T07:15")
+        self.assertEqual([item["kind"] for item in self.jobs(at, mode="trading", venue="HK",
+                                                             session_date="2026-11-30")["tasks"]], ["intraday"])
+        close, = self.jobs(at, **scope)["tasks"]
+        self.assertEqual(close["kind"], "close")
+        with patch.object(monitor, "collect_prices", return_value={"status": "awaiting_research",
+                                                                  "archive_incomplete": False}), connect(self.home) as db:
+            monitor.collect_task(db, self.home, settings(db), monitor.config(db), close["id"], at)
+            monitor.finish_task(db, close["id"], {"summary": "Daily summary", "coverage": []}, at)
+        closed = self.jobs(at, **scope)
+        stop, = [a for a in closed["pending_alerts"] if a["kind"] == "trading_stop"]
+        self.assertEqual((stop["market"], stop["session_date"]), ("SH", "2026-11-30"))
+        next_day = self.jobs(at + timedelta(days=1), **scope)
+        self.assertEqual(next_day["tasks"], [])
+        self.assertEqual([a["id"] for a in next_day["pending_alerts"] if a["kind"] == "trading_stop"], [stop["id"]])
+
+    def test_research_reminder_uses_local_openings_and_catches_up_once(self):
+        self.select(["SH:600000", "AAPL", "BTC-USDT", "HKD/CNY"])
+        with connect(self.home) as db:
+            monitor.configure(db, {"research_timezone": "Asia/Shanghai"}, True)
+        before = self.jobs(utc("2026-11-30T12:59"), mode="research")
+        self.assertFalse(any(a["kind"] == "market_open_reminder" for a in before["pending_alerts"]))
+        missed = self.jobs(utc("2026-11-30T15:00"), mode="research")
+        self.assertTrue({item["kind"] for item in missed["tasks"]} <= {"research", "fx_daily"})
+        alert, = [a for a in missed["pending_alerts"] if a["kind"] == "market_open_reminder"]
+        self.assertEqual(alert["date"], "2026-12-01")
+        markets = {item["market"]: item for item in alert["markets"]}
+        self.assertEqual(markets["CRYPTO"]["status"], "continuous")
+        self.assertEqual(markets["US"]["openings"][0]["opens_at"], "2026-12-01T22:30:00+08:00")
+        self.assertEqual(markets["SH"]["openings"][0]["opens_at"], "2026-12-01T09:30:00+08:00")
+        again = self.jobs(utc("2026-11-30T15:30"), mode="research")
+        self.assertEqual([a["id"] for a in again["pending_alerts"] if a["kind"] == "market_open_reminder"],
+                         [alert["id"]])
+        unknown = self.jobs(utc("2026-12-31T13:00"), mode="research")
+        reminder, = [a for a in unknown["pending_alerts"] if a["kind"] == "market_open_reminder"]
+        self.assertEqual(next(item["status"] for item in reminder["markets"] if item["market"] == "SH"),
+                         "needs_verification")
+
+    def test_recurring_research_uses_last_slot_before_deadline(self):
+        self.select(["SH:600000"])
+        with connect(self.home) as db:
+            monitor.configure(db, {"research_timezone": "UTC", "research_cron_times": ["02:00", "06:00"],
+                                   "research_hours": 24}, True)
+        first_at = utc("2026-11-30T05:55")
+        first, = self.jobs(first_at, mode="research")["tasks"]
+        with patch.object(monitor, "run_research", return_value={"status": "awaiting_research"}), connect(self.home) as db:
+            monitor.collect_task(db, self.home, settings(db), monitor.config(db), first["id"], first_at)
+            monitor.finish_task(db, first["id"], {"summary": "", "coverage": [], "changed": False}, first_at)
+            monitor.configure(db, {"research_hours": 4}, True)
+        second_at = utc("2026-11-30T06:00")
+        second, = self.jobs(second_at, mode="research")["tasks"]
+        with patch.object(monitor, "run_research", return_value={"status": "awaiting_research"}), connect(self.home) as db:
+            monitor.collect_task(db, self.home, settings(db), monitor.config(db), second["id"], second_at)
+            monitor.configure(db, {"research_hours": 24}, True)
+        at = utc("2026-12-01T02:00")
+        state = self.jobs(at, mode="research")
+        self.assertEqual(state["schedule_context"]["research"]["due_reason"], "deadline")
+        task, = [item for item in state["tasks"] if item["kind"] == "research"]
+        self.assertEqual(task["id"], second["id"])
+        resumed_at = utc("2026-12-01T06:00")
+        resumed = self.jobs(resumed_at, mode="research")
+        self.assertIn(task["id"], {item["id"] for item in resumed["tasks"]})
+        with connect(self.home) as db:
+            monitor.finish_task(db, task["id"], {"summary": "", "coverage": [], "changed": False}, resumed_at)
+        done = self.jobs(resumed_at, mode="research")
+        self.assertEqual(done["schedule_context"]["research"]["deadline_at"],
+                         (resumed_at + timedelta(hours=24)).isoformat())
+
+    def test_scoped_trading_honors_early_closes_and_night_session_date(self):
+        self.select(["AAPL", "0700.HK", "SGE:AU99.99"])
+        for venue, day, due in (("US", "2026-11-27", utc("2026-11-27T18:00")),
+                                ("HK", "2026-12-24", utc("2026-12-24T04:10"))):
+            scope = {"mode": "trading", "venue": venue, "session_date": day}
+            self.assertNotIn("close", {item["kind"] for item in self.jobs(due - timedelta(minutes=1), **scope)["tasks"]})
+            task, = self.jobs(due, **scope)["tasks"]
+            self.assertEqual((task["kind"], task["session_date"]), ("close", day))
+        night, = self.jobs(utc("2026-11-27T16:10"), mode="trading", venue="SGE",
+                           session_date="2026-11-30")["tasks"]
+        self.assertEqual((night["kind"], night["session_date"]), ("intraday", "2026-11-30"))
+
+    def test_close_reuses_work_saved_with_the_old_delay(self):
+        instruments = ["AAPL"]
+        self.select(instruments)
+        day = date(2026, 11, 27)
+        session = sessions.session("US", day, {})
+        closing = session["close"]
+        previous_due = closing + timedelta(minutes=10)
+        previous = monitor.task_data("close", "US", day.isoformat(), instruments, session, previous_due)
+        with connect(self.home) as db:
+            db.execute("INSERT INTO monitor_tasks VALUES (?, ?, ?, ?, ?)",
+                       (previous["id"], monitor.dump(previous),
+                        monitor.dump({"brief": {"summary": "Saved"}, "archive_incomplete": False}),
+                        previous_due.isoformat(), previous_due.isoformat()))
+        result = self.jobs(previous_due, mode="trading", venue="US", session_date=day.isoformat())
+        self.assertEqual(result["tasks"], [])
+        saved, = result["schedule_context"]["task_state"]
+        self.assertEqual((saved["id"], saved["due_at"]), (previous["id"], closing.isoformat()))
+
+    def test_opening_reminder_uses_strict_custom_cutoff(self):
+        self.select(["AAPL"])
+        with connect(self.home) as db:
+            monitor.configure(db, {"research_timezone": "UTC", "trading_day_reminder_time": "09:00",
+                                   "research_cron_times": ["02:00", "08:00", "09:00", "20:00"]}, True)
+        before = self.jobs(utc("2026-07-01T07:59"), mode="research")
+        self.assertFalse(any(a["kind"] == "market_open_reminder" for a in before["pending_alerts"]))
+        alert, = [a for a in self.jobs(utc("2026-07-01T08:00"), mode="research")["pending_alerts"]
+                  if a["kind"] == "market_open_reminder"]
+        self.assertEqual(alert["markets"][0]["openings"][0]["opens_at"], "2026-07-02T13:30:00+00:00")
 
     def test_tracked_fx_schedules_daily_archive_and_retries_missing_rates(self):
         with connect(self.home) as db:
+            db.executescript(monitor.SCHEMA)
+            monitor.configure(db, {"research_timezone": "UTC"}, True)
+
+        def jobs(at):
+            return self.jobs(at, mode="research")
+        with connect(self.home) as db:
             monitor.portfolio.track(db, "HKD/CNY", "watchlist")
         at = utc("2026-11-29T18:00")
-        state = self.jobs(at)
+        state = jobs(at)
         self.assertEqual(state["issues"], [])
         schedule = state["schedule_context"]
         self.assertEqual(schedule["fx"], {"instruments": ["HKD/CNY"], "weekday_cutover_utc": "17:00:00"})
@@ -75,55 +198,39 @@ class MonitorTest(unittest.TestCase):
             collect.assert_called_once_with(["HKD/CNY"], "daily", "2026-11-27", "2026-11-27")
             self.assertEqual(result["status"], "collected" if rows else "partial")
             if not rows:
-                retry = self.jobs(at + timedelta(minutes=15))
+                retry = jobs(at + timedelta(minutes=15))
                 self.assertNotIn(job["id"], {item["id"] for item in retry["tasks"]})
                 fx_state = next(item for item in retry["schedule_context"]["task_state"] if item["id"] == job["id"])
                 self.assertEqual(fx_state["attempted_at"], at.isoformat())
                 self.assertIsNone(fx_state["finished_at"])
         self.assertEqual(monitor.market.same_day(self.home, "csv", job["session_date"]), [rate])
-        self.assertFalse(any(item["kind"] == "fx_daily" for item in self.jobs(at + timedelta(hours=1))["tasks"]))
+        self.assertFalse(any(item["kind"] == "fx_daily" for item in jobs(at + timedelta(hours=1))["tasks"]))
 
-    def test_agent_receives_early_close_and_next_open_without_a_wake_time(self):
-        self.assertEqual(self.jobs(utc("2026-11-27T17:32"))["schedule_context"]["markets"], [])
-        self.select(["AAPL"])
-        before_close = self.jobs(utc("2026-11-27T17:32"))
-        self.assertTrue(any(task["kind"] == "intraday" for task in before_close["tasks"]))
-        after_close = self.jobs(utc("2026-11-28T05:01"))
-        self.assertNotIn("next_wake_at", after_close)
-        self.assertFalse(any(task["kind"] == "intraday" for task in after_close["tasks"]))
-        schedule = after_close["schedule_context"]
-        market, = schedule["markets"]
-        self.assertEqual((market["market"], market["timezone"]), ("US", "America/New_York"))
-        friday = before_close["schedule_context"]["markets"][0]["calendar"][0]
-        self.assertEqual(friday["close"], utc("2026-11-27T18:00").isoformat())
-        self.assertEqual(market["calendar"][0]["status"], "closed")
-        opening = next(day["segments"][0][0] for day in market["calendar"] if day.get("segments"))
-        self.assertEqual(opening, utc("2026-11-30T14:30").isoformat())
-        self.assertEqual(schedule["close_delay_minutes"], 10)
-        self.assertEqual(schedule["research_hours"], 6)
 
     def test_a_share_samples_start_after_one_interval_and_stop_at_close(self):
+        def jobs(at):
+            return self.jobs(at, mode="trading", venue="SH", session_date="2026-11-30")
         self.select(["SH:600000"])
         first_open = utc("2026-11-30T01:30")
-        first = self.jobs(first_open)
+        first = jobs(first_open)
         market, = first["schedule_context"]["markets"]
         self.assertEqual(market["active_segment"]["start_at"], first_open.isoformat())
         self.assertNotIn("intraday", {task["kind"] for task in first["tasks"]})
         self.assertNotIn("research", {task["kind"] for task in first["tasks"]})
-        self.assertIn("intraday", {task["kind"] for task in self.jobs(first_open + timedelta(minutes=15))["tasks"]})
+        self.assertIn("intraday", {task["kind"] for task in jobs(first_open + timedelta(minutes=15))["tasks"]})
 
         at = utc("2026-11-30T02:30")
-        task = next(item for item in self.jobs(at)["tasks"] if item["kind"] == "intraday")
+        task = next(item for item in jobs(at)["tasks"] if item["kind"] == "intraday")
         with patch.object(monitor, "collect_prices", return_value={"status": "collected"}), connect(self.home) as db:
             monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], at)
-        early = self.jobs(at + timedelta(minutes=14))
+        early = jobs(at + timedelta(minutes=14))
         self.assertEqual(early["schedule_context"]["markets"][0]["active_segment"]["last_attempted_at"], at.isoformat())
         self.assertNotIn("intraday", {task["kind"] for task in early["tasks"]})
-        self.assertIn("intraday", {task["kind"] for task in self.jobs(at + timedelta(minutes=15))["tasks"]})
+        self.assertIn("intraday", {task["kind"] for task in jobs(at + timedelta(minutes=15))["tasks"]})
 
         for hhmm, expected, excluded in (("03:30", "break", "intraday"), ("05:15", "intraday", "break"),
-                                         ("06:45", "intraday", None), ("07:10", "close", "intraday")):
-            kinds = {item["kind"] for item in self.jobs(utc(f"2026-11-30T{hhmm}"))["tasks"]}
+                                         ("06:45", "intraday", None), ("07:00", "close", "intraday")):
+            kinds = {item["kind"] for item in jobs(utc(f"2026-11-30T{hhmm}"))["tasks"]}
             self.assertIn(expected, kinds)
             if excluded:
                 self.assertNotIn(excluded, kinds)
@@ -131,105 +238,46 @@ class MonitorTest(unittest.TestCase):
         with connect(self.home) as db:
             monitor.configure(db, {"interval_minutes": 20}, True)
         next_open = utc("2026-12-01T01:30")
-        early = self.jobs(next_open + timedelta(minutes=19))
+        early = self.jobs(next_open + timedelta(minutes=19), mode="trading", venue="SH", session_date="2026-12-01")
         self.assertEqual(early["schedule_context"]["interval_minutes"], 20)
         self.assertNotIn("intraday", {task["kind"] for task in early["tasks"]})
-        self.assertIn("intraday", {task["kind"] for task in self.jobs(next_open + timedelta(minutes=20))["tasks"]})
+        self.assertIn("intraday", {task["kind"] for task in self.jobs(next_open + timedelta(minutes=20), mode="trading", venue="SH", session_date="2026-12-01")["tasks"]})
 
-    def test_off_hours_research_uses_last_attempt_and_defers_during_trading(self):
+
+    def test_research_and_market_collection_can_run_concurrently(self):
         self.select(["SH:600000"])
-        evening = utc("2026-11-30T11:00")  # 19:00 in Beijing.
-        first = self.jobs(evening)
-        research, = [task for task in first["tasks"] if task["kind"] == "research"]
-        self.assertIsNone(first["schedule_context"]["research"]["last_attempted_at"])
-        with patch.object(monitor, "run_research", return_value={"status": "awaiting_research"}), connect(self.home) as db:
-            monitor.collect_task(db, self.home, settings(db), monitor.config(db), research["id"], evening)
-            monitor.finish_task(db, research["id"], {"summary": "", "coverage": [], "changed": False}, evening)
-        before_due = self.jobs(evening + timedelta(hours=5, minutes=59))
-        self.assertEqual(before_due["schedule_context"]["research"]["last_attempted_at"], evening.isoformat())
-        self.assertNotIn("research", {task["kind"] for task in before_due["tasks"]})
-        following = self.jobs(evening + timedelta(hours=6))
-        second, = [task for task in following["tasks"] if task["kind"] == "research"]
-        self.assertNotEqual(second["id"], research["id"])
-        self.assertEqual(second["due_at"], utc("2026-11-30T17:00").isoformat())
-        opening = self.jobs(utc("2026-12-01T01:45"))
-        self.assertTrue(opening["schedule_context"]["research"]["paused_for_trading"])
-        self.assertNotIn("research", {task["kind"] for task in opening["tasks"]})
-
-    def test_research_uses_longest_common_gap_when_all_are_short(self):
-        start = utc("2026-11-30T00:00")
         with connect(self.home) as db:
-            db.executescript(monitor.SCHEMA)
-            monitor.configure(db, {
-                "instruments": ["METALS:GOLD", "OTHER:GOLD"],
-                "venues": {code: {"timezone": "UTC", "unit": "troy_ounce",
-                                  "calendar_source": "https://example.org/calendar"} for code in ("METALS", "OTHER")},
-            }, True)
-            monitor.import_calendar(db, [
-                {"market": code, "date": "2026-11-30", "source": "https://example.org/calendar", "segments": [],
-                 "windows": [[f"2026-11-30T{left}:00+00:00", f"2026-11-30T{right}:00+00:00"] for left, right in hours]}
-                for code, hours in {
-                    "METALS": [("00:30", "02:00"), ("05:30", "07:00"), ("08:00", "16:00"), ("17:00", "23:00")],
-                    "OTHER": [("01:30", "02:30"), ("06:30", "07:30"), ("15:30", "17:30"), ("22:30", "23:30")],
-                }.items()
-            ], True)
+            monitor.configure(db, {"research_timezone": "Asia/Shanghai", "research_cron_times": ["03:00", "10:30"]}, True)
+        at = utc("2026-11-30T02:30")
+        research = self.jobs(at, mode="research")
+        collection = self.jobs(at, mode="trading", venue="SH", session_date="2026-11-30")
+        self.assertEqual(research["schedule_context"]["research"]["due_reason"], "routine")
+        self.assertEqual([task["kind"] for task in research["tasks"]], ["research"])
+        self.assertEqual([task["kind"] for task in collection["tasks"]], ["intraday"])
 
-        self.assertFalse(any(task["kind"] == "research" for task in self.jobs(start)["tasks"]))
-        during_trade = self.jobs(start + timedelta(hours=2))
-        window = during_trade["schedule_context"]["research"]["window"]
-        self.assertEqual(window, {"start_at": utc("2026-11-30T02:30").isoformat(),
-                                  "end_at": utc("2026-11-30T05:30").isoformat(), "reason": "longest_gap"})
-        self.assertFalse(any(task["kind"] == "research" for task in during_trade["tasks"]))
-        in_gap = start + timedelta(hours=4)
-        state = self.jobs(in_gap)
-        self.assertEqual(state["schedule_context"]["research"]["due_reason"], "longest_gap")
-        task, = [item for item in state["tasks"] if item["kind"] == "research"]
-        with patch.object(monitor, "run_research", return_value={"status": "awaiting_research"}), connect(self.home) as db:
-            result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], in_gap)
-            self.assertEqual(result["status"], "awaiting_research")
-            monitor.finish_task(db, task["id"], {"summary": "", "coverage": [], "changed": False}, in_gap)
-        self.assertFalse(any(task["kind"] == "research" for task in self.jobs(in_gap + timedelta(minutes=15))["tasks"]))
+        both_running = Barrier(2, timeout=5)
 
-    def test_research_deadline_applies_during_trading_until_finished(self):
-        start = utc("2026-11-30T00:15")
-        with connect(self.home) as db:
-            db.executescript(monitor.SCHEMA)
-            monitor.configure(db, {
-                "research_hours": 48, "instruments": ["METALS:GOLD"],
-                "venues": {"METALS": {"timezone": "UTC", "unit": "troy_ounce",
-                                      "calendar_source": "https://example.org/calendar"}},
-            }, True)
-            monitor.import_calendar(db, {
-                "market": "METALS", "date": "2026-12-01", "source": "https://example.org/calendar", "segments": [],
-                "windows": [["2026-11-30T00:00:00+00:00", "2026-12-01T23:30:00+00:00"]],
-            }, True)
-        first = self.jobs(start)
-        deadline = start + timedelta(hours=24)
-        fallback_at = deadline - timedelta(minutes=15)
-        context = first["schedule_context"]["research"]
-        self.assertEqual(context["deadline_at"], deadline.isoformat())
-        self.assertEqual(context["window"], {"start_at": fallback_at.isoformat(), "end_at": deadline.isoformat(),
-                                              "reason": "deadline"})
-        almost = self.jobs(fallback_at - timedelta(minutes=1))
-        self.assertFalse(any(task["kind"] == "research" for task in almost["tasks"]))
+        def research_result(*args):
+            both_running.wait()
+            return {"status": "awaiting_research"}
 
-        state = self.jobs(fallback_at)
-        self.assertEqual(state["schedule_context"]["research"]["due_reason"], "deadline")
-        self.assertTrue(any(task["kind"] == "intraday" for task in state["tasks"]))
-        task, = [item for item in state["tasks"] if item["kind"] == "research"]
-        with patch.object(monitor, "run_research", return_value={"status": "awaiting_research"}), connect(self.home) as db:
-            monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], fallback_at)
-        resume_at = deadline
-        resume = self.jobs(resume_at)
-        self.assertEqual(resume["schedule_context"]["research"]["deadline_at"], deadline.isoformat())
-        self.assertIn(task["id"], {item["id"] for item in resume["tasks"]})
-        with connect(self.home) as db:
-            monitor.finish_task(db, task["id"], {"summary": "", "coverage": [], "changed": False}, resume_at)
-        done = self.jobs(resume_at)
-        self.assertEqual(done["schedule_context"]["research"]["deadline_at"], (resume_at + timedelta(hours=24)).isoformat())
-        self.assertFalse(any(item["kind"] == "research" for item in done["tasks"]))
+        def prices_result(*args):
+            both_running.wait()
+            return {"status": "collected", "observations": []}
+
+        def collect(state):
+            with connect(self.home) as db:
+                return monitor.collect_task(db, self.home, settings(db), monitor.config(db), state["tasks"][0]["id"], at)
+
+        with (patch.object(monitor, "run_research", side_effect=research_result),
+              patch.object(monitor, "collect_prices", side_effect=prices_result),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            results = list(workers.map(collect, (research, collection)))
+        self.assertEqual([result["status"] for result in results], ["awaiting_research", "collected"])
 
     def test_sge_night_is_part_of_monday_and_holidays_remove_night(self):
+        def jobs(at):
+            return self.jobs(at, mode="trading", venue="SGE", session_date="2026-11-30")
         regular = sessions.session("SGE", date(2026, 11, 30), {})
         self.assertEqual(regular["segments"], [
             (utc("2026-11-27T12:00"), utc("2026-11-27T18:30")),
@@ -239,17 +287,17 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(reopened["segments"], [(utc("2026-10-08T01:00"), utc("2026-10-08T07:30"))])
         self.assertEqual(sessions.session("SGE", date(2026, 10, 1), {})["segments"], [])
         self.select(["SGE:AU99.99"])
-        self.assertFalse(any(job["kind"] == "intraday" for job in self.jobs(utc("2026-09-30T12:05"))["tasks"]))
-        self.assertTrue(any(job["kind"] == "intraday" for job in self.jobs(utc("2026-11-30T04:15"))["tasks"]))
+        self.assertFalse(any(job["kind"] == "intraday" for job in jobs(utc("2026-09-30T12:05"))["tasks"]))
+        self.assertTrue(any(job["kind"] == "intraday" for job in jobs(utc("2026-11-30T04:15"))["tasks"]))
         midnight = utc("2026-11-27T16:07")
-        state = self.jobs(midnight)
+        state = jobs(midnight)
         night = next(job for job in state["tasks"] if job["kind"] == "intraday")
         self.assertEqual(night["session_date"], "2026-11-30")
         monday = next(day for day in state["schedule_context"]["markets"][0]["calendar"]
                       if day["trading_day"] == "2026-11-30")
         self.assertEqual(monday["segments"][0], [utc("2026-11-27T12:00").isoformat(),
                                                 utc("2026-11-27T18:30").isoformat()])
-        end_snapshot = next(job for job in self.jobs(utc("2026-11-27T18:31"))["tasks"]
+        end_snapshot = next(job for job in jobs(utc("2026-11-27T18:31"))["tasks"]
                             if job["kind"] == "segment_close")
         self.assertEqual((end_snapshot["session_date"], len(end_snapshot["segments"])), ("2026-11-30", 1))
 
@@ -281,6 +329,8 @@ class MonitorTest(unittest.TestCase):
             self.assertIn("alert_id", result)
 
     def test_custom_gold_venue_uses_selected_imported_feed(self):
+        def jobs(at):
+            return self.jobs(at, mode="trading", venue="METALS", session_date="2026-11-30")
         at = utc("2026-11-30T10:16")
         with connect(self.home) as db:
             db.executescript(monitor.SCHEMA)
@@ -300,7 +350,7 @@ class MonitorTest(unittest.TestCase):
                 "source": "Licensed Feed", "source_url": "https://example.org/feed",
                 "open": "20", "high": "22", "low": "19", "close": "21", "volume": "100",
             }], monitor.calendar_overrides(db), at, monitor.config(db)["venues"])
-        task = next(item for item in self.jobs(at)["tasks"] if item["kind"] == "intraday")
+        task = next(item for item in jobs(at)["tasks"] if item["kind"] == "intraday")
         with patch.object(bars, "collect_bars") as network, connect(self.home) as db:
             result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], at)
         network.assert_not_called()
@@ -308,9 +358,15 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual((row["market"], row["unit"], row["source"]), ("METALS", "troy_ounce", "Licensed Feed"))
 
     def test_research_exposes_calendar_checks_even_when_feeds_fail(self):
+        with connect(self.home) as db:
+            db.executescript(monitor.SCHEMA)
+            monitor.configure(db, {"research_timezone": "UTC"}, True)
+
+        def jobs(at):
+            return self.jobs(at, mode="research")
         self.select(["SH:600000", "AAPL", "BTC-USDT"])
         at = utc("2026-12-31T08:30")
-        task = next(item for item in self.jobs(at)["tasks"] if item["kind"] == "research")
+        task = next(item for item in jobs(at)["tasks"] if item["kind"] == "research")
         with (patch.object(events, "fed_events", side_effect=TimeoutError),
               patch.object(events, "ecb_events", return_value=[]),
               patch.object(events, "bls_events", side_effect=TimeoutError),
@@ -336,9 +392,11 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(next_day["verified_at"], at.isoformat())
 
     def test_strategy_with_fresh_historical_evidence(self):
+        def jobs(at):
+            return self.jobs(at, mode="trading", venue="US", session_date="2026-11-27")
         self.select(["AAPL"])
         at = utc("2026-11-27T15:02")
-        task = next(item for item in self.jobs(at)["tasks"] if item["kind"] == "intraday")
+        task = next(item for item in jobs(at)["tasks"] if item["kind"] == "intraday")
         seed = {"open": "20", "high": "22", "low": "19", "close": "21", "volume": "100"}
         rows = [bars.bar("AAPL", "US", "2026-11-27", utc(f"2026-11-27T14:{minute}"), 5, "USD", "test", seed)
                 for minute in (50, 55)]
@@ -364,7 +422,7 @@ class MonitorTest(unittest.TestCase):
                                    "evidence": [row["end_at"] for row in rows]}, monitor.config(db), [], at)
             self.assertEqual(monitor.pending(db, at)[0]["id"], alert["alert_id"])
             self.assertEqual(monitor.pending(db, at + timedelta(minutes=15)), [])
-        self.assertEqual(self.jobs(at)["pending_evaluations"], [])
+        self.assertEqual(jobs(at)["pending_evaluations"], [])
 
     def test_import_validates_bar_grid_and_round_trips_all_formats(self):
         at = utc("2026-11-27T19:00")
@@ -382,6 +440,8 @@ class MonitorTest(unittest.TestCase):
             bars.import_bars(self.home, "csv", [{**row, "end_at": "2026-11-27T09:36:00-05:00"}], {}, at)
 
     def test_close_recovers_incomplete_archive_without_duplicate_brief(self):
+        def jobs(at):
+            return self.jobs(at, mode="trading", venue="US", session_date="2026-11-27")
         self.select(["AAPL"])
         with connect(self.home) as db:
             configured = monitor.configure(db, {"close_bar_minutes": 90}, True)
@@ -389,7 +449,7 @@ class MonitorTest(unittest.TestCase):
             self.assertEqual(monitor.with_config_warnings(configured, "zh-hans")["warnings"][0]["code"],
                              "close_bar_interval_over_one_hour")
         at = utc("2026-11-27T18:11")
-        task = next(item for item in self.jobs(at)["tasks"] if item["kind"] == "close")
+        task = next(item for item in jobs(at)["tasks"] if item["kind"] == "close")
         opening = utc("2026-11-27T14:30")
         seed = {"open": "20", "high": "22", "low": "19", "close": "21", "volume": "100"}
         rows = [bars.bar("AAPL", "US", "2026-11-27", opening + timedelta(minutes=5 * index),
@@ -413,7 +473,7 @@ class MonitorTest(unittest.TestCase):
         aggregates = [row for row in archived if row["interval_minutes"] == "90"]
         self.assertEqual(len(archived), 45)
         self.assertEqual([row["volume"] for row in aggregates], ["1800", "1800", "600"])
-        self.assertNotIn(task["id"], {item["id"] for item in self.jobs(at + timedelta(hours=1))["tasks"]})
+        self.assertNotIn(task["id"], {item["id"] for item in jobs(at + timedelta(hours=1))["tasks"]})
 
     def test_close_rollup_respects_breaks_and_missing_bars(self):
         segments = [(utc("2026-11-27T01:30"), utc("2026-11-27T02:00")),
@@ -428,6 +488,12 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(list(bars.aggregate_bars(rows[1:], segments, segments[-1][1], 90)), rolled[1:])
 
     def test_event_change_and_verified_halt(self):
+        with connect(self.home) as db:
+            db.executescript(monitor.SCHEMA)
+            monitor.configure(db, {"research_timezone": "UTC"}, True)
+
+        def jobs(at):
+            return self.jobs(at, mode="research")
         self.select(["AAPL"])
         at = utc("2026-11-27T14:45")
         event = {"id": "aapl:example", "title": "Example release", "kind": "earnings", "status": "confirmed",
@@ -438,19 +504,20 @@ class MonitorTest(unittest.TestCase):
             db.executescript(events.SCHEMA)
             events.ingest(db, event, at)
             self.assertTrue(events.ingest(db, event, at)["reused"])
-        self.assertEqual(self.jobs(at)["pending_alerts"][0]["reason"], "upcoming")
+        self.assertEqual(jobs(at)["pending_alerts"][0]["reason"], "upcoming")
         later = at + timedelta(minutes=1)
         with connect(self.home, public=True) as db:
             events.ingest(db, {**event, "status": "rescheduled", "starts_at": "2026-11-27T12:00:00-05:00"}, later)
             events.ingest(db, {**event, "id": "aapl:halt", "kind": "trading_halt", "importance": "normal",
                               "starts_at": "2026-11-27T09:45:00-05:00"}, later)
             self.assertEqual(len(events.records(db, "aapl:example", revisions=True)), 2)
-        changed = self.jobs(later)
-        self.assertEqual([item["reason"] for item in changed["pending_alerts"]], ["event_changed"])
+        changed = jobs(later)
+        self.assertEqual([item["reason"] for item in changed["pending_alerts"] if item["kind"] == "event"],
+                         ["event_changed"])
         upcoming, = changed["schedule_context"]["upcoming_events"]
         self.assertEqual((upcoming["id"], upcoming["status"], upcoming["starts_at"]),
                          ("aapl:example", "rescheduled", utc("2026-11-27T17:00").isoformat()))
-        task = next(item for item in changed["tasks"] if item["kind"] == "intraday")
+        task = next(item for item in self.jobs(later, mode="trading", venue="US", session_date="2026-11-27")["tasks"] if item["kind"] == "intraday")
         with connect(self.home) as db:
             result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], later)
         self.assertEqual(result["observations"][0]["status"], "halted")

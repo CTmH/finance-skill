@@ -14,7 +14,7 @@ uv run --locked --extra market python scripts/market_batch.py SH:510300 BTC-USD 
 
 Choose the storage directory, language, and market file format before initializing. Market tables support CSV, XLSX and Parquet. Private financial records and personalized reports live in a private SQLite database. Public reports use a separate SQLite database with tagged multilingual search. [Local CLI and scheduled workflow](references/workflows.md)
 
-Use `monitor tick` for session-aware monitoring, instrument strategies and the event calendar. [Monitoring setup and scheduler prompt](references/monitoring.md)
+Use `monitor tick --mode trading` for market monitoring and `monitor tick --mode research` for research and event reminders. [Monitoring setup and scheduler prompt](references/monitoring.md)
 
 Use `--project` and an absolute script path from a different working directory. For a read-only checkout, set `UV_PROJECT_ENVIRONMENT` to a writable virtual environment path. Commit lockfile updates after testing. [uv projects guide](https://docs.astral.sh/uv/guides/projects/)
 
