@@ -41,11 +41,11 @@ Pass a stable `key` for a digest, or allow a source URL to identify it. Optional
 
 Start with the bundled or declared tool listed in [the provider reference](../providers.md). If coverage is inadequate, both workflows may use another enabled, read-only tool or Skill or the harness's basic search/browser. Query only public parameters. Open and verify the original source before importing search findings. Map confirmed values into the market envelope, or record a public method, conclusion and citations as an analysis report. Preserve limitations and avoid extrapolating omitted measurements.
 
-## Scheduled brief
+## Portfolio brief
 
 For session-aware polling, strategy evaluations, lunch and close briefs, and event reminders, use [session monitoring](monitoring.md).
 
-Set up a recurring agent task in your harness and direct its output to a private destination accessible only to your household. You can use this prompt for the task.
+Generate a redacted portfolio brief on demand or from a separate scheduled job. Use a private destination.
 
 > Use finance for the end-of-day briefing in my configured data directory. Collect public prices and news for tracked markets, archive evidence, run the scheduled analysis and reply with a redacted brief in my saved language.
 

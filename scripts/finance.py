@@ -106,10 +106,10 @@ def parser():
 
 def add_monitor_commands(commands):
     jobs = commands.add_parser("monitor").add_subparsers(dest="action", required=True)
-    tick = jobs.add_parser("tick")
-    tick.add_argument("--mode", choices=("trading", "research"), required=True)
-    tick.add_argument("--market")
-    tick.add_argument("--session-date", type=iso_date)
+    trading = jobs.add_parser("trading")
+    trading.add_argument("market")
+    trading.add_argument("--session-date", type=iso_date)
+    jobs.add_parser("research")
     jobs.add_parser("config")
     for name in ("configure", "calendar-import"):
         job = jobs.add_parser(name)
@@ -127,7 +127,10 @@ def add_monitor_commands(commands):
     decision = jobs.add_parser("decide")
     decision.add_argument("--evaluation", required=True)
     decision.add_argument("--input", required=True)
-    jobs.add_parser("alerts")
+    alerts = jobs.add_parser("alerts")
+    alerts.add_argument("scope", nargs="?", choices=("trading", "research"))
+    alerts.add_argument("market", nargs="?")
+    alerts.add_argument("--session-date", type=iso_date)
     jobs.add_parser("ack").add_argument("--id", required=True)
 
     strategies = commands.add_parser("strategy").add_subparsers(dest="action", required=True)
@@ -171,6 +174,8 @@ def run_monitor(args, home, db, storage):
                    (args.instrument is None or args.instrument.upper() in row["instruments"])]
         return finance_events.upcoming(matches, now, now + timedelta(days=args.days)) if args.days else matches
 
+    if action == "alerts":
+        return monitor.list_alerts(db, home, now, mode=args.scope, venue=args.market, session_date=args.session_date)
     db.executescript(monitor.SCHEMA)
     if args.command == "strategy":
         if action == "show":
@@ -188,8 +193,10 @@ def run_monitor(args, home, db, storage):
                                             storage["preferred_language"])
     if action == "calendar-import":
         return monitor.import_calendar(db, read_json(args.input), args.confirm)
-    if action == "tick":
-        return monitor.tick(db, home, settings, now, mode=args.mode, venue=args.market, session_date=args.session_date)
+    if action == "trading":
+        return monitor.tick(db, home, settings, now, mode=action, venue=args.market, session_date=args.session_date)
+    if action == "research":
+        return monitor.tick(db, home, settings, now, mode=action)
     if action == "collect":
         return monitor.collect_task(db, home, storage, settings, args.task, now)
     if action == "finish":
@@ -208,8 +215,6 @@ def run_monitor(args, home, db, storage):
     if action == "ingest-bars":
         return finance_intraday.import_bars(home, storage["market_format"], read_records(args.input),
                                             monitor.calendar_overrides(db), now, settings["venues"])
-    if action == "alerts":
-        return monitor.pending(db, now, monitor.public_events(home), monitor.active_instruments(db, settings))
     matched = db.execute("UPDATE monitor_alerts SET acknowledged_at=coalesce(acknowledged_at,?) WHERE id=?",
                          (now.isoformat(), args.id)).rowcount
     return {"id": args.id, "acknowledged": bool(matched)}
@@ -273,7 +278,7 @@ def run(args):
     if command == "market" and args.action == "collect" and not args.save:
         return collect_market(args)
     if not (home / "private.sqlite3").exists():
-        if command in ("status", "scheduled") or command == "monitor" and args.action == "tick":
+        if command in ("status", "scheduled") or command == "monitor" and args.action in ("trading", "research"):
             return {"status": "needs_setup", "data_dir": str(home), "formats": FORMATS}
         raise ValueError("first confirm the storage path, format and language with init --confirm")
     with connect(home) as db:
