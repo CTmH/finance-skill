@@ -336,7 +336,7 @@ class MonitorTest(unittest.TestCase):
         response = Mock()
         response.json.return_value = {
             "heyue": "Au99.99", "times": ["23:59", "00:00", "00:06", "00:07", "09:00"],
-            "data": ["770", "771", "772", "999", "999"], "delaystr": "2026年11月28日 00:06:57",
+            "data": ["770", "771", "772", "999", "999"], "delaystr": "2026年11月30日 00:06:57",
         }
         with connect(self.home) as db:
             monitor.change_strategy(db, "SGE:AU99.99", {"body": "Check whether price rose above 771."},
@@ -346,6 +346,8 @@ class MonitorTest(unittest.TestCase):
         packet = result["observations"][0]["evaluation"]
         self.assertTrue(packet["price_only"])
         self.assertEqual(packet["latest"]["close"], "772")
+        self.assertEqual(packet["latest"]["date"], "2026-11-30")
+        self.assertEqual(packet["latest"]["observed_at"], utc("2026-11-27T16:06:57").isoformat())
         self.assertEqual([row["close"] for row in packet["intraday_history"]], ["770", "771"])
         self.assertEqual(packet["latest"]["volume"], "")
         self.assertEqual(packet["latest"]["high"], "")
@@ -359,6 +361,47 @@ class MonitorTest(unittest.TestCase):
                                     "evidence": evidence, "required_fields": ["close"]},
                                     monitor.config(db), [], midnight)
             self.assertIn("alert_id", result)
+
+    def test_sge_snapshot_uses_session_timestamps_without_moving_cutoff(self):
+        day = "2026-12-01"
+        segments = sessions.session("SGE", date.fromisoformat(day), {})["segments"]
+        for label, at, clock, observed in (
+            ("2026年12月01日 20:30:59", "2026-11-30T12:32", "20:30", "2026-11-30T12:30:59"),
+            ("2026年12月01日 00:06:57", "2026-11-30T16:07", "00:06", "2026-11-30T16:06:57"),
+            ("2026年12月01日 09:05:01", "2026-12-01T01:06", "09:05", "2026-12-01T01:05:01"),
+            ("2026年11月30日 20:30:59", "2026-11-30T12:32", "20:30", "2026-11-30T12:30:59"),
+        ):
+            with self.subTest(label=label):
+                response = Mock()
+                response.json.return_value = {"heyue": "Au99.99", "delaystr": label, "times": [clock], "data": ["770"]}
+                with patch("requests.get", return_value=response):
+                    row, = bars.sge_points("SGE:AU99.99", day, segments, utc(at))
+                self.assertEqual(row["date"], day)
+                self.assertEqual(row["observed_at"], utc(observed).isoformat())
+                self.assertEqual(row["end_at"], utc(observed).replace(second=0).isoformat())
+
+        response = Mock()
+        response.json.return_value = {"heyue": "Au99.99", "delaystr": "2026年12月01日 20:30:59",
+                                      "times": ["20:30"], "data": ["770"]}
+        with patch("requests.get", return_value=response):
+            rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", day, segments, utc("2026-11-30T12:30:30"))
+        self.assertEqual(rows, [])
+        self.assertIn("later than the requested cutoff", failures[0]["error"])
+
+        reopening_day = date(2026, 10, 8)
+        reopening = sessions.session("SGE", reopening_day, {})["segments"]
+        response.json.return_value["delaystr"] = "2026年10月08日 20:30:59"
+        with patch("requests.get", return_value=response):
+            rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", reopening_day.isoformat(),
+                                                 reopening, utc("2026-10-08T02:00"))
+        self.assertEqual(rows, [])
+        self.assertIn("does not map to a unique requested session time", failures[0]["error"])
+        ambiguous = [segments[0], tuple(boundary - timedelta(days=1) for boundary in segments[0])]
+        response.json.return_value["delaystr"] = "2026年12月01日 20:30:59"
+        with patch("requests.get", return_value=response):
+            rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", day, ambiguous, utc("2026-11-30T12:32"))
+        self.assertEqual(rows, [])
+        self.assertIn("does not map to a unique requested session time", failures[0]["error"])
 
     def test_custom_gold_venue_uses_selected_imported_feed(self):
         def jobs(at):

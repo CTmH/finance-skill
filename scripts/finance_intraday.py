@@ -51,6 +51,28 @@ def bar(instrument, market, day, start, minutes, currency, source, fields, *, en
             "interval_minutes": str(minutes), "data_kind": "ohlcv", **activity}
 
 
+def sge_updated_at(delaystr, day, segments, zone):
+    reported = datetime.strptime(delaystr, "%Y年%m月%d日 %H:%M:%S").replace(tzinfo=zone)
+    if any(left <= reported <= right for left, right in segments):
+        return reported
+
+    # SGE may pair the exchange trading date with a clock from an earlier night session.
+    candidates = set()
+    if reported.date().isoformat() == day:
+        for left, right in segments:
+            first = left.astimezone(zone).date()
+            last = right.astimezone(zone).date()
+            if first == last:
+                continue
+            for offset in range((last - first).days + 1):
+                candidate = datetime.combine(first + timedelta(days=offset), reported.time(), zone)
+                if left <= candidate <= right:
+                    candidates.add(candidate)
+    if len(candidates) != 1:
+        raise ValueError("SGE feed update does not map to a unique requested session time")
+    return candidates.pop()
+
+
 def sge_points(instrument, day, segments, until):
     import requests
 
@@ -65,7 +87,7 @@ def sge_points(instrument, day, segments, until):
     payload = response.json()
     if payload["heyue"].upper() != instrument.split(":")[-1] or len(payload["times"]) != len(payload["data"]):
         raise ValueError("unexpected SGE instrument or time series shape")
-    updated = datetime.strptime(payload["delaystr"], "%Y年%m月%d日 %H:%M:%S").replace(tzinfo=zone)
+    updated = sge_updated_at(payload["delaystr"], day, segments, zone)
     if updated > until:
         raise ValueError("SGE feed update is later than the requested cutoff")
     minute = timedelta(minutes=1)
