@@ -91,33 +91,52 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(command("alerts"), [])
         with connect(self.home) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='monitor_tasks'").fetchone())
-        with self.assertRaisesRegex(ValueError, "--session-date"):
-            command("trading", "SH")
+        self.assertIn("tasks", command("trading", "SH"))
+        with self.assertRaisesRegex(ValueError, "five-field"):
+            command("trading", "SH", "--cron-expr", "15")
         self.assertIn("tasks", command("trading", "SH", "--session-date", "2026-11-30"))
         with self.assertRaisesRegex(ValueError, "research_timezone"):
             command("research")
 
-    def test_research_reminder_uses_local_openings_and_catches_up_once(self):
-        self.select(["SH:600000", "AAPL", "BTC-USDT", "HKD/CNY"])
+    def test_close_summary_checks_holiday_and_restores_friday_coverage(self):
+        self.select(["SH:600000"])
         with connect(self.home) as db:
-            monitor.configure(db, {"research_timezone": "Asia/Shanghai"}, True)
-        before = self.jobs(utc("2026-11-30T12:59"), mode="research")
-        self.assertFalse(any(a["kind"] == "market_open_reminder" for a in before["pending_alerts"]))
-        missed = self.jobs(utc("2026-11-30T15:00"), mode="research")
-        self.assertTrue({item["kind"] for item in missed["tasks"]} <= {"research", "fx_daily"})
-        alert, = [a for a in missed["pending_alerts"] if a["kind"] == "market_open_reminder"]
-        self.assertEqual(alert["date"], "2026-12-01")
-        markets = {item["market"]: item for item in alert["markets"]}
-        self.assertEqual(markets["CRYPTO"]["status"], "continuous")
-        self.assertEqual(markets["US"]["openings"][0]["opens_at"], "2026-12-01T22:30:00+08:00")
-        self.assertEqual(markets["SH"]["openings"][0]["opens_at"], "2026-12-01T09:30:00+08:00")
-        again = self.jobs(utc("2026-11-30T15:30"), mode="research")
-        self.assertEqual([a["id"] for a in again["pending_alerts"] if a["kind"] == "market_open_reminder"],
-                         [alert["id"]])
-        unknown = self.jobs(utc("2026-12-31T13:00"), mode="research")
-        reminder, = [a for a in unknown["pending_alerts"] if a["kind"] == "market_open_reminder"]
-        self.assertEqual(next(item["status"] for item in reminder["markets"] if item["market"] == "SH"),
-                         "needs_verification")
+            monitor.import_calendar(db, {"market": "SH", "date": "2026-11-27", "segments": [],
+                                         "source": sessions.CN_SOURCES["SH"]}, True)
+        full = "*/15 9-15 * * 1-5"
+        weekdays = "*/15 9-15 * * 1-4"
+        for day, expression, expected in (("2026-11-26", full, weekdays), ("2026-11-30", weekdays, full)):
+            at = utc(f"{day}T07:00")
+            state = self.jobs(at, mode="trading", venue="SH", cron_expr=expression)
+            task, = state["tasks"]
+            self.assertEqual((task["kind"], task["session_date"]), ("close", day))
+            with (patch.object(monitor, "collect_prices", return_value={"status": "awaiting_research",
+                                                                       "archive_incomplete": False}),
+                  connect(self.home) as db):
+                result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], at)
+                review = result["cron_review"]
+                self.assertEqual(review["suggested_expression"], expected)
+                monitor.finish_task(db, task["id"], {"summary": "Daily summary", "coverage": []}, at)
+            with connect(self.home) as db:
+                alerts = monitor.list_alerts(db, self.home, at, mode="trading", venue="SH", session_date=day)
+            alert, = alerts
+            self.assertEqual(alert["kind"], "brief")
+            self.assertEqual(alert["cron_review"], review)
+            if expression == full:
+                self.assertEqual(review["next_trading_day"]["date"], "2026-11-30")
+                self.assertEqual(review["closed_triggers"], ["2026-11-27"])
+            else:
+                self.assertEqual(review["missing"][0]["date"], "2026-12-04")
+        holiday = self.jobs(utc("2026-11-27T02:00"), mode="trading", venue="SH", cron_expr=full)
+        self.assertEqual(holiday["tasks"], [])
+
+    def test_cron_review_flags_missing_close_without_changing_the_hours(self):
+        task = {"market": "SH", "session_date": "2026-11-30",
+                "cron": {"expression": "*/15 1-6 * * 1-5", "timezone": "UTC"}}
+        review = monitor.cron.review(task, {}, {})
+        self.assertEqual(review["status"], "review")
+        self.assertEqual(review["missing"][0], {"date": "2026-12-01", "missing": ["close"]})
+        self.assertNotIn("suggested_expression", review)
 
     def test_recurring_research_uses_last_slot_before_deadline(self):
         self.select(["SH:600000"])
@@ -160,6 +179,8 @@ class MonitorTest(unittest.TestCase):
         night, = self.jobs(utc("2026-11-27T16:10"), mode="trading", venue="SGE",
                            session_date="2026-11-30")["tasks"]
         self.assertEqual((night["kind"], night["session_date"]), ("intraday", "2026-11-30"))
+        recurring, = self.jobs(utc("2026-11-27T16:10"), mode="trading", venue="SGE")["tasks"]
+        self.assertEqual(recurring["id"], night["id"])
 
     def test_close_reuses_work_saved_with_the_old_delay(self):
         instruments = ["AAPL"]
@@ -181,16 +202,13 @@ class MonitorTest(unittest.TestCase):
             rows = db.execute("SELECT id FROM monitor_tasks").fetchall()
         self.assertEqual([row["id"] for row in rows], [previous["id"]])
 
-    def test_opening_reminder_uses_strict_custom_cutoff(self):
+    def test_research_excludes_legacy_opening_reminders(self):
         self.select(["AAPL"])
+        at = utc("2026-11-30T21:00")
         with connect(self.home) as db:
-            monitor.configure(db, {"research_timezone": "UTC", "trading_day_reminder_time": "09:00",
-                                   "research_cron_times": ["02:00", "08:00", "09:00", "20:00"]}, True)
-        before = self.jobs(utc("2026-07-01T07:59"), mode="research")
-        self.assertFalse(any(a["kind"] == "market_open_reminder" for a in before["pending_alerts"]))
-        alert, = [a for a in self.jobs(utc("2026-07-01T08:00"), mode="research")["pending_alerts"]
-                  if a["kind"] == "market_open_reminder"]
-        self.assertEqual(alert["markets"][0]["openings"][0]["opens_at"], "2026-07-02T13:30:00+00:00")
+            monitor.configure(db, {"research_timezone": "UTC"}, True)
+            monitor.queue(db, "legacy", "market_open_reminder", {}, at)
+        self.assertEqual(self.jobs(at, mode="research")["pending_alerts"], [])
 
     def test_tracked_fx_schedules_daily_archive_and_retries_missing_rates(self):
         with connect(self.home) as db:

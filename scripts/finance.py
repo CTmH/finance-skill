@@ -109,6 +109,8 @@ def add_monitor_commands(commands):
     trading = jobs.add_parser("trading")
     trading.add_argument("market")
     trading.add_argument("--session-date", type=iso_date)
+    trading.add_argument("--cron-expr")
+    trading.add_argument("--cron-timezone")
     jobs.add_parser("research")
     jobs.add_parser("config")
     for name in ("configure", "calendar-import"):
@@ -194,7 +196,8 @@ def run_monitor(args, home, db, storage):
     if action == "calendar-import":
         return monitor.import_calendar(db, read_json(args.input), args.confirm)
     if action == "trading":
-        return monitor.tick(db, home, settings, now, mode=action, venue=args.market, session_date=args.session_date)
+        return monitor.tick(db, home, settings, now, mode=action, venue=args.market, session_date=args.session_date,
+                            cron_expr=args.cron_expr, cron_timezone=args.cron_timezone)
     if action == "research":
         return monitor.tick(db, home, settings, now, mode=action)
     if action == "collect":

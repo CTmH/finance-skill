@@ -3,7 +3,7 @@ name = "personal-finance-skill"
 version = "0.2.3"
 license = "BSD-2-Clause"
 requires-python = ">=3.14"
-dependencies = ["filelock>=3.16"]
+dependencies = ["croniter>=6.0", "filelock>=3.16"]
 
 [project.optional-dependencies]
 tables = ["openpyxl>=3.1.5", "pyarrow>=18"]

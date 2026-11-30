@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from filelock import FileLock
 
+import finance_cron as cron
 import finance_events as events
 import finance_intraday as intraday
 import finance_market as market
@@ -50,7 +51,7 @@ CREATE TABLE IF NOT EXISTS monitor_alerts (
 DEFAULTS = {"close_bar_minutes": 5, "research_hours": 6, "event_days": 30, "event_hours": 24,
             "max_age_minutes": 10, "daily_lookback": 20, "instruments": [], "topics": [],
             "crypto_alert_window": None, "venues": {}, "data_sources": {}, "research_timezone": None,
-            "research_cron_times": ["03:00", "09:00", "15:00", "21:00"], "trading_day_reminder_time": "22:00"}
+            "research_cron_times": ["03:00", "09:00", "15:00", "21:00"]}
 FX_CUTOVER = time(17)
 SEGMENT_CLOSE_DELAY_MINUTES = 1
 ARCHIVE_RETRY_MINUTES = 30
@@ -102,12 +103,9 @@ def configure(db, raw, confirm):
         except (TypeError, ZoneInfoNotFoundError, ValueError) as error:
             raise ValueError("research_timezone must be an IANA timezone") from error
     times = data["research_cron_times"]
-    cutoff = sessions.clock(data["trading_day_reminder_time"])
     if not isinstance(times, list) or not times:
         raise ValueError("research_cron_times must be a nonempty array")
     clocks = {sessions.clock(value) for value in times}
-    if min(clocks) >= cutoff:
-        raise ValueError("research_cron_times needs at least one time before trading_day_reminder_time")
     data["research_cron_times"] = [clock.strftime("%H:%M") for clock in sorted(clocks)]
     if not isinstance(data["venues"], dict) or not isinstance(data["data_sources"], dict):
         raise ValueError("venues and data_sources must be objects")
@@ -186,6 +184,8 @@ def pending(db, at, records=(), instruments=None):
     result = []
     for row in db.execute("""SELECT * FROM monitor_alerts WHERE acknowledged_at IS NULL
                             AND (expires_at IS NULL OR expires_at>?) ORDER BY created_at,id""", (at.isoformat(),)):
+        if row["kind"] == "market_open_reminder":
+            continue
         data = json.loads(row["data"])
         if row["kind"] == "trade_review":
             instrument = data["instrument"]
@@ -204,17 +204,15 @@ def scoped_alerts(alerts, mode, venue, session_date):
             and (not session_date or alert["session_date"] == session_date)
         )]
     if mode == "research":
-        return [alert for alert in alerts if alert["kind"] in ("event", "market_open_reminder")
+        return [alert for alert in alerts if alert["kind"] == "event"
                 or alert["kind"] == "brief" and alert.get("task_kind") == "research"]
     return alerts
 
 
-def trading_venue(settings, venue, session_date):
+def trading_venue(settings, venue):
     venue = (venue or "").upper()
     if venue not in sessions.ZONES and venue not in settings["venues"]:
         raise ValueError("trading requires a supported market")
-    if not session_date and venue != "CRYPTO":
-        raise ValueError("trading requires --session-date except for continuous CRYPTO")
     return venue
 
 
@@ -222,7 +220,7 @@ def list_alerts(db, home, at, *, mode=None, venue=None, session_date=None):
     initialized = db.execute("SELECT 1 FROM sqlite_schema WHERE name='monitor_alerts' AND type='table'").fetchone()
     settings = config(db) if initialized else DEFAULTS
     if mode == "trading":
-        venue = trading_venue(settings, venue, session_date)
+        venue = trading_venue(settings, venue)
     elif venue or session_date:
         raise ValueError("market and --session-date are only for trading alerts")
     if not initialized:
@@ -327,50 +325,6 @@ def recurring_research(settings, at, deadline, attempted, pace):
     return None if any(at < slot <= deadline for slot in slots) else "deadline"
 
 
-def queue_opening_reminder(db, settings, grouped, overrides, at):
-    zone = ZoneInfo(settings["research_timezone"])
-    day = at.astimezone(zone).date()
-    cutoff = sessions.clock(settings["trading_day_reminder_time"])
-    slots = [slot for value in settings["research_cron_times"] if sessions.clock(value) < cutoff
-             for slot in clock_occurrences(day, sessions.clock(value), zone)]
-    if (slots and at < max(slots)) or (not slots and at.astimezone(zone).time() < cutoff):
-        return
-    tomorrow = day + timedelta(days=1)
-    left = datetime.combine(tomorrow, time.min, zone)
-    right = datetime.combine(tomorrow + timedelta(days=1), time.min, zone)
-    venues = settings["venues"]
-    markets = []
-    for place, selected in sorted(grouped.items()):
-        entry = {"market": place, "instruments": selected, "status": "closed", "openings": []}
-        markets.append(entry)
-        if place == "CRYPTO":
-            entry["status"] = "continuous"
-            continue
-        exchange_zone = sessions.zone_for(place, venues)
-        exchange_day = left.astimezone(exchange_zone).date()
-        last_day = (right.astimezone(timezone.utc) - timedelta(microseconds=1)).astimezone(exchange_zone).date()
-        lookahead = 7 if place == "SGE" or place in venues else 0
-        while exchange_day <= last_day + timedelta(days=lookahead):
-            session = sessions.session(place, exchange_day, overrides, venues)
-            if session:
-                for opened, _ in session["segments"]:
-                    if left <= opened < right:
-                        entry["openings"].append({"opens_at": opened.astimezone(zone).isoformat(),
-                                                  "session_date": exchange_day.isoformat(), "source": session["source"]})
-                if exchange_day <= last_day and session["close"] and not session["segments"]:
-                    entry["status"] = "needs_verification"
-            elif exchange_day <= last_day:
-                entry["status"] = "needs_verification"
-            exchange_day += timedelta(days=1)
-        if entry["openings"]:
-            entry["status"] = "opens"
-            entry["openings"].sort(key=lambda item: intraday.moment(item["opens_at"]))
-        if entry["status"] == "needs_verification":
-            entry["official_sources"] = sessions.OFFICIAL_CALENDAR_SOURCES.get(place) or [venues[place]["calendar_source"]]
-    queue(db, key("market_open_reminder", day.isoformat()), "market_open_reminder",
-          {"date": tomorrow.isoformat(), "timezone": zone.key, "markets": markets}, at, left.astimezone(timezone.utc))
-
-
 def research_schedule(db, settings, instruments, at):
     context = {"deadline_at": None, "due_reason": None}
     if not (instruments or settings["topics"]):
@@ -408,16 +362,17 @@ def research_schedule(db, settings, instruments, at):
     return context, task
 
 
-def tick(db, home, settings, at, *, mode, venue=None, session_date=None):
+def tick(db, home, settings, at, *, mode, venue=None, session_date=None, cron_expr=None, cron_timezone=None):
     at = at.astimezone(timezone.utc)
     pinned = date.fromisoformat(session_date) if session_date else None
     venues = settings["venues"]
     if mode not in ("trading", "research"):
         raise ValueError("tick requires trading or research mode")
     if mode == "trading":
-        venue = trading_venue(settings, venue, session_date)
-    elif venue or pinned:
-        raise ValueError("--market and --session-date are only for trading mode")
+        venue = trading_venue(settings, venue)
+        cadence = cron.schedule(cron_expr, cron_timezone, sessions.zone_for(venue, venues))
+    elif venue or pinned or cron_expr or cron_timezone:
+        raise ValueError("market, session date and cron options are only for trading")
     if mode == "research" and not settings["research_timezone"]:
         raise ValueError("configure research_timezone before running research mode")
     instruments = active_instruments(db, settings)
@@ -456,9 +411,18 @@ def tick(db, home, settings, at, *, mode, venue=None, session_date=None):
             issues.append({"market": place, "date": trading_day.isoformat(), "status": "calendar_missing"})
         elif pinned and not active["close"]:
             issues.append({"market": place, "date": session_date, "status": "non_trading_day"})
-        if mode == "research" or active is None:
+        if mode == "research":
             continue
 
+        if not pinned and (place == "SGE" or place in venues):
+            for offset in range(1, 8):
+                candidate_day = trading_day + timedelta(days=offset)
+                candidate = sessions.session(place, candidate_day, overrides, venues)
+                if candidate and candidate["segments"] and candidate["segments"][0][0] <= at < candidate["close"]:
+                    trading_day, active = candidate_day, candidate
+                    break
+        if active is None:
+            continue
         segments = active["segments"]
         for index, (left, right) in enumerate(segments):
             if left <= at < right:
@@ -477,12 +441,15 @@ def tick(db, home, settings, at, *, mode, venue=None, session_date=None):
                     due.append(task_data("segment_close", place, trading_day.isoformat(), selected,
                                          {**active, "segments": [(left, right)]}, snapshot_at, following))
 
-        # Only the continuous UTC crypto job can run without an explicit exchange date.
-        close_day = pinned or (at.date() - timedelta(days=1))
-        closed_session = active if pinned else sessions.session(place, close_day, overrides, venues)
+        close_day = trading_day
+        if not pinned and place == "CRYPTO":
+            close_day -= timedelta(days=1)
+        closed_session = active if close_day == trading_day else sessions.session(place, close_day, overrides, venues)
         if (closing := closed_session["close"]) and closing <= at:
             close = task_data("close", place, close_day.isoformat(), selected, closed_session, closing)
-            close["stop_after_close"] = pinned is not None
+            close["stop_after_close"] = pinned is not None and cadence is None
+            if cadence:
+                close["cron"] = cadence
             due.append(close)
     research = None
     if mode == "research":
@@ -490,8 +457,6 @@ def tick(db, home, settings, at, *, mode, venue=None, session_date=None):
         if research_task:
             due.append(research_task)
         event_alerts(db, records, instruments, settings, at)
-        if grouped:
-            queue_opening_reminder(db, settings, grouped, overrides, at)
     tasks = []
     for task in due:
         row = db.execute("SELECT * FROM monitor_tasks WHERE id=?", (task["id"],)).fetchone()
@@ -724,6 +689,8 @@ def collect_task(db, home, storage, settings, task_id, at):
             result = collect_daily_fx(home, storage["market_format"], task)
         else:
             result = collect_prices(db, home, storage, settings, task, at)
+            if task["kind"] == "close":
+                result["cron_review"] = cron.review(task, calendar_overrides(db), settings["venues"])
         finished = (at.isoformat() if task["kind"] in ("intraday", "fx_daily", "segment_close")
                     and result["status"] == "collected" else None)
         db.execute("UPDATE monitor_tasks SET attempted_at=?, result=?, finished_at=? WHERE id=?",
@@ -943,9 +910,11 @@ def finish_task(db, task_id, raw, at):
         # A partial close digest can be followed by one final digest when missing data arrives.
         alert_id = (key("brief", "close", task["market"], task["session_date"], incomplete)
                     if task["kind"] == "close" else key("brief", task_id, incomplete))
-        queue(db, alert_id, "brief", {"task_id": task_id, "task_kind": task["kind"],
-                                     "market": task["market"], "session_date": task["session_date"],
-                                     "archive_incomplete": incomplete, "summary": raw["summary"]}, at)
+        brief = {"task_id": task_id, "task_kind": task["kind"], "market": task["market"],
+                 "session_date": task["session_date"], "archive_incomplete": incomplete, "summary": raw["summary"]}
+        if task["kind"] == "close":
+            brief["cron_review"] = cron.review(task, calendar_overrides(db), config(db)["venues"])
+        queue(db, alert_id, "brief", brief, at)
     else:
         alert_id = None
     if task.get("stop_after_close"):
