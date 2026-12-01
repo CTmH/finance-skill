@@ -19,6 +19,7 @@ CN_SOURCES = {
 }
 US_SOURCE = "https://www.nyse.com/trade/hours-calendars"
 SGE_HOLIDAYS = "https://www.sge.com.cn/jjsnotice/10007108"
+SGE_NIGHT_OPEN = time(20)
 OFFICIAL_CALENDAR_SOURCES = {
     **{market: [url] for market, url in CN_SOURCES.items()},
     "HK": ["https://www.hkex.com.hk/News/HKEX-Calendar?sc_lang=en",
@@ -180,7 +181,7 @@ def session(market, day, overrides, venues=None):
         prior_open = (bool(override_prior["segments"] or override_prior["final_close"] or override_prior.get("windows"))
                       if override_prior else prior_calendar and previous.strftime("%m-%d") not in prior_calendar[0].split())
         if prior_open:
-            left = datetime.combine(previous, time(20), zone).astimezone(timezone.utc)
+            left = datetime.combine(previous, SGE_NIGHT_OPEN, zone).astimezone(timezone.utc)
             right = datetime.combine(previous + timedelta(days=1), time(2, 30), zone).astimezone(timezone.utc)
             segments.insert(0, (left, right))
     close = segments[-1][1] if segments else None

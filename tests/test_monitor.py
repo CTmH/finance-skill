@@ -373,10 +373,9 @@ class MonitorTest(unittest.TestCase):
             ("2026年11月30日 20:30:59", "2026-11-30T12:32", "20:30", "2026-11-30T12:30:59"),
         ):
             with self.subTest(label=label):
-                response = Mock()
-                response.json.return_value = {"heyue": "Au99.99", "delaystr": label, "times": [clock], "data": ["770"]}
-                with patch("requests.get", return_value=response):
-                    row, = bars.sge_points("SGE:AU99.99", day, segments, utc(at))
+                payload = {"heyue": "Au99.99", "delaystr": label, "times": [clock], "data": ["770"]}
+                row, = bars.sge_snapshot_points(payload, "SGE:AU99.99", day, segments, segments, utc(at),
+                                                snapshot_as_of=utc(at))
                 self.assertEqual(row["date"], day)
                 self.assertEqual(row["observed_at"], utc(observed).isoformat())
                 self.assertEqual(row["end_at"], utc(observed).replace(second=0).isoformat())
@@ -385,7 +384,9 @@ class MonitorTest(unittest.TestCase):
         response.json.return_value = {"heyue": "Au99.99", "delaystr": "2026年12月01日 20:30:59",
                                       "times": ["20:30"], "data": ["770"]}
         with patch("requests.get", return_value=response):
-            rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", day, segments, utc("2026-11-30T12:30:30"))
+            cutoff = utc("2026-11-30T12:30:30")
+            rows, _, failures = bars.collect_sge_bars("SGE:AU99.99", day, segments, segments, cutoff,
+                                                     snapshot_as_of=cutoff)
         self.assertEqual(rows, [])
         self.assertIn("later than the requested cutoff", failures[0]["error"])
 
@@ -393,16 +394,39 @@ class MonitorTest(unittest.TestCase):
         reopening = sessions.session("SGE", reopening_day, {})["segments"]
         response.json.return_value["delaystr"] = "2026年10月08日 20:30:59"
         with patch("requests.get", return_value=response):
-            rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", reopening_day.isoformat(),
-                                                 reopening, utc("2026-10-08T02:00"))
+            rows, _, failures = bars.collect_sge_bars("SGE:AU99.99", reopening_day.isoformat(),
+                                                     reopening, reopening, reopening[-1][1])
         self.assertEqual(rows, [])
         self.assertIn("does not map to a unique requested session time", failures[0]["error"])
-        ambiguous = [segments[0], tuple(boundary - timedelta(days=1) for boundary in segments[0])]
+        ambiguous = [tuple(boundary - timedelta(days=1) for boundary in segments[0]), *segments]
         response.json.return_value["delaystr"] = "2026年12月01日 20:30:59"
         with patch("requests.get", return_value=response):
-            rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", day, ambiguous, utc("2026-11-30T12:32"))
+            rows, _, failures = bars.collect_sge_bars("SGE:AU99.99", day, ambiguous, ambiguous,
+                                                     utc("2026-11-30T12:32"))
         self.assertEqual(rows, [])
         self.assertIn("does not map to a unique requested session time", failures[0]["error"])
+
+        clocks = [(left + timedelta(minutes=minute)).astimezone(bars.SGE_ZONE).strftime("%H:%M")
+                  for left, right in segments for minute in range((right - left) // timedelta(minutes=1) + 1)]
+        payload = {"heyue": "Au99.99", "delaystr": "2026年12月01日 15:45:00",
+                   "times": clocks, "data": ["780"] * len(clocks)}
+        for scope, cutoff, expected in (
+            (segments[1:], utc("2026-12-01T07:30"), 390),
+            (segments, utc("2026-12-01T07:30"), 780),
+            (segments[1:], utc("2026-12-01T07:00"), 360),
+            (segments, utc("2026-12-01T07:00"), 750),
+            (segments[:1], utc("2026-11-30T18:30"), 390),
+        ):
+            with self.subTest(segments=len(scope), cutoff=cutoff):
+                archived = list(bars.sge_snapshot_points(payload, "SGE:AU99.99", day, segments, scope, cutoff))
+                self.assertEqual(len(archived), expected)
+                self.assertEqual(max(row["end_at"] for row in archived), cutoff.isoformat())
+                self.assertEqual({row["observed_at"] for row in archived}, {utc("2026-12-01T07:45").isoformat()})
+        with self.assertRaisesRegex(ValueError, "later than the requested cutoff"):
+            list(bars.sge_snapshot_points(payload, "SGE:AU99.99", day, segments, segments,
+                                          utc("2026-12-01T07:00"), snapshot_as_of=utc("2026-12-01T07:00")))
+        with self.assertRaisesRegex(ValueError, "minute clock maps to multiple session times"):
+            list(bars.sge_snapshot_points(payload, "SGE:AU99.99", day, ambiguous, segments, segments[-1][1]))
 
     def test_sge_close_backfills_both_segments_from_a_cumulative_snapshot(self):
         instrument, day = "SGE:AU99.99", "2026-12-01"
@@ -426,7 +450,7 @@ class MonitorTest(unittest.TestCase):
         # A cached night snapshot with the same trading label must not count as a completed day.
         payload["delaystr"] = "2026年12月01日 20:30:59"
         with patch("requests.get", return_value=response):
-            stale, _, failures = bars.collect_bars(instrument, "SGE", day, segments, segments[-1][1], backfill=True)
+            stale, _, failures = bars.collect_sge_bars(instrument, day, segments, segments, segments[-1][1])
         self.assertEqual(len(stale), 30)
         self.assertEqual(failures, [])
 
@@ -453,6 +477,13 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(archived[-1]["end_at"], utc("2026-12-01T07:30").isoformat())
         self.assertEqual(archived[-1]["observed_at"], utc("2026-12-01T07:45").isoformat())
         self.assertEqual(archived[-1]["close"], "780")
+        live_at = utc("2026-12-01T07:00")
+        live, = self.jobs(live_at, mode="trading", venue="SGE")["tasks"]
+        with patch("requests.get", return_value=response), connect(self.home) as db:
+            replay = monitor.collect_task(db, self.home, settings(db), monitor.config(db), live["id"], live_at)
+        observed, = replay["observations"]
+        self.assertEqual(observed["coverage"]["available"], 0)
+        self.assertIn("later than the requested cutoff", observed["failures"][0]["error"])
 
     def test_custom_gold_venue_uses_selected_imported_feed(self):
         def jobs(at):

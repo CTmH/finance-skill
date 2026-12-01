@@ -10,13 +10,14 @@ import finance_crypto as crypto
 import finance_yahoo as yahoo
 from finance_market import FIELDS, market_row, table_read, write_table_atomic
 from finance_reports import source_url
-from finance_sessions import ZONES, instrument_code, market_for, session
+from finance_sessions import SGE_NIGHT_OPEN, ZONES, instrument_code, market_for, session
 from finance_store import decimal, iso_date, object_keys, timestamp
 
 BAR_FIELDS = FIELDS + ("start_at", "end_at", "interval_minutes", "turnover", "trade_count", "data_kind")
 PRICE_KEYS = ("open", "high", "low", "close", "volume")
 SGE_GRAPH = "https://www.sge.com.cn/graph/quotations"
 SGE_POINTS = "SGE minute price points"
+SGE_ZONE = ZoneInfo(ZONES["SGE"])
 
 
 def validate_interval(minutes):
@@ -51,72 +52,97 @@ def bar(instrument, market, day, start, minutes, currency, source, fields, *, en
             "interval_minutes": str(minutes), "data_kind": "ohlcv", **activity}
 
 
-def sge_updated_at(delaystr, day, segments, zone, until, *, backfill=False):
-    reported = datetime.strptime(delaystr, "%Y年%m月%d日 %H:%M:%S").replace(tzinfo=zone)
-    closing = segments[-1][1]
-    if any(left <= reported <= right for left, right in segments):
-        updated = reported
-    else:
-        # SGE may pair the exchange trading date with a clock from an earlier night session.
+def sge_snapshot_at(delaystr, day, session_segments):
+    reported = datetime.strptime(delaystr, "%Y年%m月%d日 %H:%M:%S").replace(tzinfo=SGE_ZONE)
+    if any(left <= reported <= right for left, right in session_segments):
+        return reported
+
+    if reported.date().isoformat() == day:
+        # The trading-date label can accompany a clock from an earlier night session.
         candidates = set()
-        if reported.date().isoformat() == day:
-            for left, right in segments:
-                first = left.astimezone(zone).date()
-                last = right.astimezone(zone).date()
-                if first == last:
-                    continue
-                for offset in range((last - first).days + 1):
-                    candidate = datetime.combine(first + timedelta(days=offset), reported.time(), zone)
-                    if left <= candidate <= right:
-                        candidates.add(candidate)
-        # Treat a trading-date-labelled night clock as a night observation first.
-        # A cumulative close snapshot can also be published after the last minute.
-        if (not candidates and backfill and closing <= until and reported > closing
-                and reported.date().isoformat() == day == closing.astimezone(zone).date().isoformat()):
-            return reported
-        if len(candidates) != 1:
-            raise ValueError("SGE feed update does not map to a unique requested session time")
-        updated = candidates.pop()
-    if updated > until:
+        for left, right in session_segments:
+            first = left.astimezone(SGE_ZONE).date()
+            last = right.astimezone(SGE_ZONE).date()
+            if first == last:
+                continue
+            for offset in range((last - first).days + 1):
+                candidate = datetime.combine(first + timedelta(days=offset), reported.time(), SGE_ZONE)
+                if left <= candidate <= right:
+                    candidates.add(candidate)
+        if len(candidates) == 1:
+            return candidates.pop()
+        if not candidates:
+            left, close = max(session_segments, key=lambda segment: segment[1])
+            # A publication after the day session belongs to it until the evening handover.
+            if (left.astimezone(SGE_ZONE).date() == close.astimezone(SGE_ZONE).date() == reported.date()
+                    and reported > close and reported.time() < SGE_NIGHT_OPEN):
+                return reported
+    raise ValueError("SGE feed update does not map to a unique requested session time")
+
+
+def sge_snapshot_points(payload, instrument, day, session_segments, segments, bars_until, *, snapshot_as_of=None):
+    if (payload["heyue"].upper() != instrument.split(":")[-1] or not isinstance(payload["times"], list)
+            or not isinstance(payload["data"], list) or len(payload["times"]) != len(payload["data"])):
+        raise ValueError("unexpected SGE instrument or time series shape")
+    updated = sge_snapshot_at(payload["delaystr"], day, session_segments)
+    if snapshot_as_of is not None and updated > snapshot_as_of:
         raise ValueError("SGE feed update is later than the requested cutoff")
-    return updated
+
+    # Check for ambiguous clocks across the full trading day, even for a partial archive.
+    by_clock = {}
+    minute = timedelta(minutes=1)
+    session_end = max(right for _, right in session_segments)
+    for start, end in intervals(session_segments, 1, session_end):
+        stamp = moment(end)
+        if stamp - moment(start) != minute:
+            continue
+        clock = stamp.astimezone(SGE_ZONE).strftime("%H:%M")
+        if clock in by_clock:
+            raise ValueError(f"SGE minute clock maps to multiple session times: {clock}")
+        by_clock[clock] = (start, end)
+
+    requested = intervals(segments, 1, min(bars_until, updated))
+    seen = {}
+    for clock, value in zip(payload["times"], payload["data"]):
+        window = by_clock.get(clock)
+        if window not in requested or value in ("", "-", "--", None):
+            continue
+        price = decimal(value)
+        if price <= 0:
+            continue
+        if window in seen:
+            if seen[window] != price:
+                raise ValueError(f"conflicting SGE prices for minute clock: {clock}")
+            continue
+        seen[window] = price
+        start, end = window
+        row = market_row({"instrument": instrument, "market": "SGE", "date": day, "currency": "CNY",
+                          "unit": "gram", "basis": "raw", "source": SGE_POINTS, "close": value,
+                          "observed_at": updated.isoformat(), "source_url": SGE_GRAPH})
+        yield {**row, "start_at": start, "end_at": end, "interval_minutes": "1",
+               "turnover": "", "trade_count": "", "data_kind": "price_point"}
 
 
-def sge_points(instrument, day, segments, until, *, backfill=False):
+def collect_sge_bars(instrument, day, session_segments, segments, bars_until, *, snapshot_as_of=None):
     import requests
 
-    if not segments:
-        return
-    zone = ZoneInfo(ZONES["SGE"])
-    response = requests.get(SGE_GRAPH, params={"instid": "Au99.99"}, timeout=(4, 10), headers={
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Referer": "https://www.sge.com.cn/", "Origin": "https://www.sge.com.cn",
-        "X-Requested-With": "XMLHttpRequest", "User-Agent": "Mozilla/5.0",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    })
-    response.raise_for_status()
-    payload = response.json()
-    if payload["heyue"].upper() != instrument.split(":")[-1] or len(payload["times"]) != len(payload["data"]):
-        raise ValueError("unexpected SGE instrument or time series shape")
-    updated = sge_updated_at(payload["delaystr"], day, segments, zone, until, backfill=backfill)
-    minute = timedelta(minutes=1)
-    for left, right in segments:
-        cutoff = min(right, updated, until)
-        if cutoff <= left:
-            continue
-        by_time = {moment(end).astimezone(zone).strftime("%H:%M"): (start, end)
-                   for start, end in intervals([(left, right)], 1, cutoff)}
-        for clock, value in zip(payload["times"], payload["data"]):
-            if clock not in by_time or value in ("", "-", "--", None) or decimal(value) <= 0:
-                continue
-            start, end = by_time[clock]
-            if moment(end) - moment(start) != minute:
-                continue
-            row = market_row({"instrument": instrument, "market": "SGE", "date": day, "currency": "CNY",
-                              "unit": "gram", "basis": "raw", "source": SGE_POINTS, "close": value,
-                              "observed_at": updated.isoformat(), "source_url": SGE_GRAPH})
-            yield {**row, "start_at": start, "end_at": end, "interval_minutes": "1",
-                   "turnover": "", "trade_count": "", "data_kind": "price_point"}
+    rows, failures = [], []
+    if session_segments and segments:
+        try:
+            response = requests.get(SGE_GRAPH, params={"instid": "Au99.99"}, timeout=(4, 10), headers={
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Referer": "https://www.sge.com.cn/", "Origin": "https://www.sge.com.cn",
+                "X-Requested-With": "XMLHttpRequest", "User-Agent": "Mozilla/5.0",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            })
+            response.raise_for_status()
+            rows = list(sge_snapshot_points(response.json(), instrument, day, session_segments, segments, bars_until,
+                                            snapshot_as_of=snapshot_as_of))
+        except Exception as error:
+            failures = [{"source": SGE_POINTS, "status": "source_error", "error": str(error)}]
+    if not rows and not failures:
+        failures = [{"source": SGE_POINTS, "status": "no_data"}]
+    return rows, coverage(rows, segments, bars_until, 1), failures
 
 
 def ak_bars(instrument, market, day, segments, until, minutes):
@@ -239,13 +265,6 @@ def aggregate_bars(rows, segments, until, minutes):
 
 
 def collect_bars(instrument, market, day, segments, until, *, backfill=False):
-    if market == "SGE":
-        try:
-            rows = list(sge_points(instrument, day, segments, until, backfill=backfill))
-            failures = [] if rows else [{"source": SGE_POINTS, "status": "no_data"}]
-        except Exception as error:
-            rows, failures = [], [{"source": SGE_POINTS, "status": "source_error", "error": str(error)}]
-        return rows, coverage(rows, segments, until, 1), failures
     best, best_quality, failures = [], None, []
     for minutes in (5, 15, 30) if backfill else (5,):
         if market == "CRYPTO":

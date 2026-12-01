@@ -751,6 +751,10 @@ def collect_prices(db, home, storage, settings, task, at):
     if kind == "break":
         segments = [(left, right) for left, right in segments if right <= intraday.moment(task["due_at"])]
     end = min(at, segments[-1][1]) if segments else at
+    sge_sessions = segments
+    if place == "SGE" and kind in ("break", "segment_close"):
+        full_session = sessions.session(place, date.fromisoformat(day), calendar_overrides(db), settings["venues"])
+        sge_sessions = full_session["segments"] if full_session else []
     requested = settings["close_bar_minutes"] if kind == "close" else 5
     observations = []
     # Gather public inputs before opening a private write transaction.
@@ -765,7 +769,14 @@ def collect_prices(db, home, storage, settings, task, at):
             continue
         provider = settings["data_sources"].get(instrument, "builtin")
         if provider == "builtin" and place not in settings["venues"]:
-            rows, quality, failures = intraday.collect_bars(instrument, place, day, segments, end, backfill=kind == "close")
+            if place == "SGE":
+                rows, quality, failures = intraday.collect_sge_bars(
+                    instrument, day, sge_sessions, segments, end, snapshot_as_of=at if kind == "intraday" else None
+                )
+            else:
+                rows, quality, failures = intraday.collect_bars(
+                    instrument, place, day, segments, end, backfill=kind == "close"
+                )
         else:
             rows, quality = [], intraday.coverage([], segments, end, requested)
             failures = [] if provider != "builtin" else [{"source": "external", "status": "source_not_configured"}]
@@ -773,6 +784,9 @@ def collect_prices(db, home, storage, settings, task, at):
         candidates = {}
         for row in stored:
             if provider != "builtin" and row["source"] != provider:
+                continue
+            if (kind == "intraday" and row["source"] == intraday.SGE_POINTS
+                    and row["observed_at"] and intraday.moment(row["observed_at"]) > at):
                 continue
             start_at, end_at = intraday.moment(row["start_at"]), intraday.moment(row["end_at"])
             size = timedelta(minutes=int(row["interval_minutes"]))
