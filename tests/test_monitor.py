@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import finance
@@ -402,6 +403,56 @@ class MonitorTest(unittest.TestCase):
             rows, _, failures = bars.collect_bars("SGE:AU99.99", "SGE", day, ambiguous, utc("2026-11-30T12:32"))
         self.assertEqual(rows, [])
         self.assertIn("does not map to a unique requested session time", failures[0]["error"])
+
+    def test_sge_close_backfills_both_segments_from_a_cumulative_snapshot(self):
+        instrument, day = "SGE:AU99.99", "2026-12-01"
+        self.select([instrument])
+        segments = sessions.session("SGE", date.fromisoformat(day), {})["segments"]
+        zone = ZoneInfo("Asia/Shanghai")
+        clocks = [(left + timedelta(minutes=minute)).astimezone(zone).strftime("%H:%M")
+                  for left, right in segments for minute in range((right - left) // timedelta(minutes=1) + 1)]
+        self.assertEqual(len(clocks), 782)
+        response = Mock()
+        payload = {"heyue": "Au99.99", "delaystr": "2026年12月01日 02:03:00",
+                   "times": clocks, "data": ["770"] * 781 + ["780.0"]}
+        response.json.return_value = payload
+
+        night_at = utc("2026-11-30T18:03")
+        night, = self.jobs(night_at, mode="trading", venue="SGE")["tasks"]
+        with patch("requests.get", return_value=response), connect(self.home) as db:
+            monitor.collect_task(db, self.home, settings(db), monitor.config(db), night["id"], night_at)
+        self.assertEqual(len(bars.history(self.home, "csv", instrument, day)), 363)
+
+        # A cached night snapshot with the same trading label must not count as a completed day.
+        payload["delaystr"] = "2026年12月01日 20:30:59"
+        with patch("requests.get", return_value=response):
+            stale, _, failures = bars.collect_bars(instrument, "SGE", day, segments, segments[-1][1], backfill=True)
+        self.assertEqual(len(stale), 30)
+        self.assertEqual(failures, [])
+
+        payload["delaystr"] = "2026年12月01日 15:45:00"
+        close_at = utc("2026-12-01T08:13")
+        close, = self.jobs(close_at, mode="trading", venue="SGE")["tasks"]
+        self.assertEqual(close["kind"], "close")
+        daily = bars.market_row({"instrument": instrument, "market": "SGE", "date": day,
+                                 "currency": "CNY", "unit": "gram", "basis": "raw", "source": "test", "close": "780"})
+        with (patch("requests.get", return_value=response),
+              patch.object(monitor.market_batch, "collect", side_effect=[
+                  {"daily": {"observations": [daily], "errors": []}}, {},
+              ]), connect(self.home) as db):
+            result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), close["id"], close_at)
+            self.assertFalse(result["archive_incomplete"])
+            self.assertEqual(monitor.finish_task(db, close["id"], {"summary": "Close", "coverage": []},
+                                                 close_at)["status"], "finished")
+        observed, = result["observations"]
+        self.assertEqual(observed["failures"], [])
+        self.assertEqual(observed["coverage"]["missing"], [])
+        self.assertEqual(observed["coverage"]["available"], 780)
+        archived = bars.history(self.home, "csv", instrument, day)
+        self.assertEqual(len(archived), 780)
+        self.assertEqual(archived[-1]["end_at"], utc("2026-12-01T07:30").isoformat())
+        self.assertEqual(archived[-1]["observed_at"], utc("2026-12-01T07:45").isoformat())
+        self.assertEqual(archived[-1]["close"], "780")
 
     def test_custom_gold_venue_uses_selected_imported_feed(self):
         def jobs(at):
