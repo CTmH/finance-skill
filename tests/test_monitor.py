@@ -363,6 +363,128 @@ class MonitorTest(unittest.TestCase):
                                     monitor.config(db), [], midnight)
             self.assertIn("alert_id", result)
 
+    def test_sina_ohlcv_fallback_uses_exchange_sessions_and_completed_bars(self):
+        cases = [
+            ("SH:600519", "SH", "2026-12-01", "2026-12-01T05:07", "day",
+             ("2026-11-30 13:05:00", "2026-12-01 12:10:00", "2026-12-01 13:05:00", "2026-12-01 13:10:00"),
+             "2026-12-01T05:05", bars.SINA_CN_KLINE, bars.SINA_CN_BARS,
+             {"symbol": "sh600519", "scale": 5, "ma": "no", "datalen": 240}, "CNY",
+             {"open": "20", "high": "22", "low": "19", "close": "21", "volume": "50", "amount": "1040"}),
+            ("AAPL", "US", "2026-11-27", "2026-11-27T19:00", "d",
+             ("2026-11-25 13:00:00", "2026-11-27 09:30:00", "2026-11-27 13:00:00", "2026-11-27 13:05:00"),
+             "2026-11-27T18:00", bars.SINA_US_KLINE, bars.SINA_US_BARS,
+             {"symbol": "aapl", "type": 5, "___qn": 3}, "USD",
+             {"o": "20", "h": "22", "l": "19", "c": "21", "v": "50", "a": "1040"}),
+        ]
+        for instrument, venue, day, cutoff, time_key, clocks, latest, url, source, params, currency, seed in cases:
+            with self.subTest(venue=venue):
+                segments = sessions.session(venue, date.fromisoformat(day), {})["segments"]
+                response = Mock()
+                response.json.return_value = [{time_key: clock, **seed} for clock in clocks]
+                primary = "yahoo_bars" if venue == "US" else "ak_bars"
+                with (patch.object(bars, primary, autospec=True, side_effect=TimeoutError("unavailable")),
+                      patch("requests.get", return_value=response) as request):
+                    rows, quality, failures = bars.collect_bars(instrument, venue, day, segments, utc(cutoff))
+                self.assertEqual((request.call_args.args, request.call_args.kwargs["params"]), ((url,), params))
+                self.assertEqual(quality["available"], 1)
+                self.assertEqual(failures, [{"source": primary, "status": "source_error", "error": "unavailable"}])
+                row, = rows
+                self.assertEqual((row["end_at"], row["source"], row["currency"], row["data_kind"]),
+                                 (utc(latest).isoformat(), source, currency, "ohlcv"))
+                self.assertEqual((row["close"], row["volume"], row["volume_unit"], row["turnover"]),
+                                 ("21", "50", "share", "1040"))
+
+    def test_sina_hk_falls_back_for_gaps_and_uses_completed_regular_minutes(self):
+        instrument, day = "1810.HK", "2026-12-01"
+        segments = sessions.session("HK", date.fromisoformat(day), {})["segments"]
+        zone = ZoneInfo("Asia/Hong_Kong")
+        clocks = [(left + timedelta(minutes=minute)).astimezone(zone).strftime("%H:%M:%S")
+                  for left, right in segments for minute in range((right - left) // timedelta(minutes=1) + 1)]
+        points = [{"m": clock, "price": "26.2", "volume": "0" if clock == "13:00:00" else "17"}
+                  for clock in clocks]
+        points[0]["date"] = day
+        for point in points:
+            if point["m"] in {"12:00:00", "16:00:00"}:
+                point["price"] = "999"
+        response = Mock()
+        response.json.return_value = {"result": {"status": {"code": 0}, "data": [
+            [{"date": "2026-11-30", "m": "09:30:00", "price": "999"}], points,
+        ]}}
+
+        start = segments[0][0]
+        seed = {"open": "26", "high": "26.5", "low": "25.8", "close": "26.2", "volume": "50"}
+        native = bars.bar(instrument, "HK", day, start, 5, "HKD", "AKShare", seed)
+        with (patch.object(bars, "ak_bars", autospec=True, return_value=[native]) as ak,
+              patch("requests.get", return_value=response) as request):
+            rows, _, _ = bars.collect_bars(instrument, "HK", day, segments, start + timedelta(minutes=5))
+            self.assertEqual(rows, [native])
+            request.assert_not_called()
+
+            cutoff = utc("2026-12-01T05:02")
+            rows, quality, failures = bars.collect_bars(instrument, "HK", day, segments, cutoff)
+            request.assert_called_once_with(bars.SINA_HK_MINLINE, params={"symbol": "01810"}, timeout=(4, 10))
+            self.assertEqual(failures, [])
+            self.assertEqual((quality["available"], quality["missing"]), (152, []))
+            self.assertEqual(rows[0]["start_at"], start.isoformat())
+            self.assertEqual(rows[-1]["end_at"], cutoff.isoformat())
+            self.assertEqual(rows[-2]["volume"], "0")
+            self.assertEqual({row["close"] for row in rows}, {"26.2"})
+
+            ak.reset_mock()
+            request.reset_mock()
+            rows, quality, failures = bars.collect_bars(instrument, "HK", day, segments, segments[-1][1], backfill=True)
+            self.assertEqual([call.args[-1] for call in ak.call_args_list], [5, 15, 30])
+            request.assert_called_once()
+            self.assertEqual(failures, [])
+            self.assertEqual((quality["available"], quality["missing"]), (330, []))
+            self.assertEqual(rows[-1]["end_at"], segments[-1][1].isoformat())
+            self.assertEqual({row["close"] for row in rows}, {"26.2"})
+
+        half_day = "2026-12-24"
+        half_segments = sessions.session("HK", date.fromisoformat(half_day), {})["segments"]
+        points[0]["date"] = half_day
+        with patch("requests.get", return_value=response):
+            rows = list(bars.sina_hk_points(instrument, half_day, half_segments, utc("2026-12-24T05:30")))
+        self.assertEqual(len(rows), 150)
+        self.assertEqual(rows[-1]["end_at"], half_segments[-1][1].isoformat())
+
+    def test_sina_hk_archives_points_and_supplies_price_only_strategy_evidence(self):
+        instrument, day = "1810.HK", "2026-12-01"
+        at = utc("2026-12-01T01:32")
+        self.select([instrument])
+        task, = self.jobs(at, mode="trading", venue="HK")["tasks"]
+        response = Mock()
+        response.json.return_value = {"result": {"status": {"code": 0}, "data": [[
+            {"date": day, "m": "09:30:00", "price": "25.9", "volume": "100"},
+            {"m": "09:31:00", "price": "26.1", "volume": "37"},
+            {"m": "09:32:00", "price": "999", "volume": "123"},
+        ]]}}
+        with connect(self.home) as db:
+            monitor.change_strategy(db, instrument, {"body": "Review a price cross above 26."}, "en", at, confirm=True)
+        with (patch.object(bars, "ak_bars", autospec=True, side_effect=TimeoutError("unavailable")),
+              patch("requests.get", return_value=response), connect(self.home) as db):
+            result = monitor.collect_task(db, self.home, settings(db), monitor.config(db), task["id"], at)
+        observed, = result["observations"]
+        self.assertEqual(observed["failures"][0]["status"], "source_error")
+        packet = observed["evaluation"]
+        self.assertTrue(packet["price_only"])
+        self.assertEqual([row["close"] for row in packet["intraday_history"]], ["25.9"])
+        saved = bars.history(self.home, "csv", instrument, day)
+        self.assertEqual(len(saved), 2)
+        latest = saved[-1]
+        self.assertEqual((latest["source"], latest["data_kind"], latest["end_at"]), (
+            bars.SINA_HK_POINTS, "price_point", at.isoformat(),
+        ))
+        self.assertEqual((latest["close"], latest["volume"]), ("26.1", "37"))
+        self.assertEqual(latest["source_url"], f"{bars.SINA_HK_MINLINE}?symbol=01810")
+        self.assertTrue(all(latest[key] == "" for key in ("open", "high", "low", "volume_unit", "turnover", "trade_count")))
+        with connect(self.home) as db:
+            decision = monitor.decide(db, packet["id"], {
+                "status": "met", "reason": "Price crossed 26", "required_fields": ["close"],
+                "evidence": [row["end_at"] for row in saved],
+            }, monitor.config(db), [], at)
+        self.assertIn("alert_id", decision)
+
     def test_sge_snapshot_uses_session_timestamps_without_moving_cutoff(self):
         day = "2026-12-01"
         segments = sessions.session("SGE", date.fromisoformat(day), {})["segments"]

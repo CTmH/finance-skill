@@ -812,9 +812,10 @@ def collect_prices(db, home, storage, settings, task, at):
                 checked = intraday.coverage(series, segments, end, int(series[0]["interval_minutes"]))
                 missing_minutes = checked["missing_minutes"]
                 latest_at = max(intraday.moment(item["end_at"]).timestamp() for item in series)
-                rank = (missing_minutes, checked["interval_minutes"] != requested,
+                sina_fallback = series[0]["source"] in (intraday.SINA_CN_BARS, intraday.SINA_HK_POINTS, intraday.SINA_US_BARS)
+                rank = (missing_minutes, sina_fallback, checked["interval_minutes"] != requested,
                         checked["interval_minutes"], -latest_at) if kind == "close" else (
-                    -latest_at, checked["interval_minutes"], missing_minutes,
+                    -latest_at, sina_fallback, checked["interval_minutes"], missing_minutes,
                 )
                 choices.append((rank, series, checked))
             _, rows, quality = min(choices, key=lambda item: item[0])

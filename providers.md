@@ -16,6 +16,12 @@ uv run --locked --extra market python scripts/market_batch.py --watchlist --days
 
 `yf_query.py`, `market_batch.py`, the scheduled collector, and the bundled quote and history scripts use AKShare's Sina daily history when Yahoo returns a rate-limit error (HTTP 429 or `YFRateLimitError`) for a supported US or Hong Kong stock. Use `ak_query.py` to select Sina directly. Sina accepts plain US tickers such as `AAPL` and standard HKD tickers such as `0700.HK`. The fallback preserves the requested instrument and labels the source as `AKShare/stock_us_hist_sina` or `AKShare/stock_hk_hist_sina`. A Sina quote is the latest completed daily close with its session date. Headlines and other Yahoo stock formats use their existing providers. [AKShare changelog](https://github.com/akfamily/akshare/blob/main/docs/changelog.md)
 
+## Sina minute data
+
+The built-in monitor tries Sina when the primary intraday source lacks complete coverage. For supported mainland stocks and ETFs, `CN_MarketDataService.getKLineData` on `quotes.sina.cn` returns CNY OHLCV and turnover. For plain US tickers such as `AAPL`, `US_MinKService.getMinK` on `stock.finance.sina.com.cn` returns USD OHLCV and turnover. Both use bar-end timestamps in the exchange timezone. The monitor first asks for five-minute bars and can also try 15- and 30-minute bars at close. Strategy checks apply the configured freshness limit. [Sina mainland minute feed](https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=sh600519&scale=5&ma=no&datalen=5) · [Sina US minute feed](https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getMinK?symbol=aapl&type=5&___qn=3)
+
+Hong Kong uses `HK_MinlineService.getMinline` on `quotes.sina.cn`. Sina takes a five-digit code such as `01810` for `1810.HK`. It provides recent sessions of HKD minute prices and a reported volume field. The archive records these as one-minute price points and preserves volume as supplied, with its unit unspecified. Open, high, low, turnover, and trade count stay blank. The monitor uses these points for price-only strategy checks. Use `monitor bars --instrument 1810.HK --date YYYY-MM-DD` to read the archived points. [Sina minute feed for 01810](https://quotes.sina.cn/hk/api/openapi.php/HK_MinlineService.getMinline?symbol=01810)
+
 ## Bundled tools
 
 From the Skill directory:

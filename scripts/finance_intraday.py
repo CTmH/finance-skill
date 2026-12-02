@@ -2,7 +2,8 @@
 
 import hashlib
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import finance_akshare as ak
@@ -18,6 +19,12 @@ PRICE_KEYS = ("open", "high", "low", "close", "volume")
 SGE_GRAPH = "https://www.sge.com.cn/graph/quotations"
 SGE_POINTS = "SGE minute price points"
 SGE_ZONE = ZoneInfo(ZONES["SGE"])
+SINA_CN_KLINE = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+SINA_CN_BARS = "Sina/CN_MarketDataService.getKLineData"
+SINA_HK_MINLINE = "https://quotes.sina.cn/hk/api/openapi.php/HK_MinlineService.getMinline"
+SINA_HK_POINTS = "Sina/HK_MinlineService.getMinline"
+SINA_US_KLINE = "https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getMinK"
+SINA_US_BARS = "Sina/US_MinKService.getMinK"
 
 
 def validate_interval(minutes):
@@ -171,6 +178,87 @@ def ak_bars(instrument, market, day, segments, until, minutes):
                        "volume": row.get("成交量"), "turnover": row.get("成交额")})
 
 
+def sina_hk_points(instrument, day, segments, until):
+    import requests
+
+    code = instrument.split(".")[0].zfill(5)
+    response = requests.get(SINA_HK_MINLINE, params={"symbol": code}, timeout=(4, 10))
+    response.raise_for_status()
+    result = response.json()["result"]
+    status = result["status"]["code"]
+    if status != 0:
+        raise ValueError(f"Sina Hong Kong minute feed returned status {status}")
+    if not isinstance(result["data"], list):
+        raise ValueError("unexpected Sina Hong Kong minute payload")
+
+    zone = ZoneInfo(ZONES["HK"])
+    trading_date = date.fromisoformat(day)
+    windows = dict(intervals(segments, 1, until))
+    points = {}
+    for series in result["data"]:
+        if not series or series[0]["date"] != day:
+            continue
+        for point in series:
+            # Sina labels minute starts and can include placeholders at the session ends.
+            clock = time.fromisoformat(point["m"])
+            if clock.tzinfo is not None:
+                raise ValueError("Sina Hong Kong minute clock must use local time")
+            start = datetime.combine(trading_date, clock, zone).astimezone(timezone.utc).isoformat()
+            price = point.get("price")
+            if start not in windows or price in (None, "", "-", "--") or decimal(price) <= 0:
+                continue
+            row = market_row({"instrument": instrument, "market": "HK", "date": day, "currency": "HKD",
+                              "unit": "share", "basis": "raw", "source": SINA_HK_POINTS, "close": price,
+                              "volume": point.get("volume"), "source_url": f"{SINA_HK_MINLINE}?symbol={code}"})
+            if start in points and points[start] != row:
+                raise ValueError(f"conflicting Sina Hong Kong price points for {start}")
+            points[start] = row
+    for start, row in sorted(points.items()):
+        yield {**row, "start_at": start, "end_at": windows[start], "interval_minutes": "1",
+               "turnover": "", "trade_count": "", "data_kind": "price_point"}
+
+
+def sina_ohlcv_bars(instrument, market, day, segments, until, minutes):
+    import requests
+
+    if market == "US":
+        symbol = ak.sina_symbol(instrument)
+        if symbol is None:
+            return
+        url, source, currency, time_key = SINA_US_KLINE, SINA_US_BARS, "USD", "d"
+        params = {"symbol": symbol[1].lower(), "type": minutes, "___qn": 3}
+        fields = dict(zip((*PRICE_KEYS, "turnover"), ("o", "h", "l", "c", "v", "a")))
+    else:
+        kind, exchange, code = ak.route(instrument)
+        if kind not in ("stock", "etf"):
+            return
+        url, source, currency, time_key = SINA_CN_KLINE, SINA_CN_BARS, "CNY", "day"
+        params = {"symbol": exchange.lower() + code, "scale": minutes, "ma": "no", "datalen": 240}
+        fields = {**dict(zip(PRICE_KEYS, PRICE_KEYS)), "turnover": "amount"}
+    response = requests.get(url, params=params, timeout=(4, 10),
+                            headers={"Referer": "https://finance.sina.com.cn/"})
+    response.raise_for_status()
+    records = response.json()
+    if not isinstance(records, list):
+        raise ValueError("unexpected Sina OHLCV payload")
+    origin = f"{url}?{urlencode(params)}"
+    windows = {end: moment(start) for start, end in intervals(segments, minutes, until)}
+    zone = ZoneInfo(ZONES[market])
+    size = timedelta(minutes=minutes)
+    for record in records:
+        ended = datetime.fromisoformat(record[time_key])
+        if ended.tzinfo is not None:
+            raise ValueError("Sina OHLCV clock must use exchange local time")
+        if ended.date().isoformat() != day:
+            continue
+        end = ended.replace(tzinfo=zone).astimezone(timezone.utc)
+        start = windows.get(end.isoformat())
+        if start and end - start == size:
+            row = bar(instrument, market, day, start, minutes, currency, source,
+                      {**{key: record.get(label) for key, label in fields.items()}, "volume_unit": "share"}, end=end)
+            yield {**row, "source_url": origin}
+
+
 def yahoo_bars(instrument, market, day, segments, until, minutes):
     with yahoo.yahoo_client(True) as client:
         ticker = client.Ticker(instrument)
@@ -265,28 +353,41 @@ def aggregate_bars(rows, segments, until, minutes):
 
 
 def collect_bars(instrument, market, day, segments, until, *, backfill=False):
-    best, best_quality, failures = [], None, []
+    bar_fallback = {"SH": SINA_CN_BARS, "SZ": SINA_CN_BARS, "BJ": SINA_CN_BARS, "US": SINA_US_BARS}.get(market)
+    has_fallback = bar_fallback is not None or market == "HK"
+    providers = []
     for minutes in (5, 15, 30) if backfill else (5,):
         if market == "CRYPTO":
-            providers = [(host or "Kraken", crypto_bars, (instrument, day, segments, until, minutes, host))
-                         for host in (*crypto.BINANCE, None)]
+            providers.extend((host or "Kraken", minutes, crypto_bars, (instrument, day, segments, until, minutes, host))
+                             for host in (*crypto.BINANCE, None))
         else:
             provider = yahoo_bars if market == "US" else ak_bars
-            providers = [(provider.__name__, provider, (instrument, market, day, segments, until, minutes))]
-        for source, fetch, args in providers:
-            try:
-                records = list(fetch(*args))
-                quality = coverage(records, segments, until, minutes)
-                if records and (best_quality is None or
-                                len(quality["missing"]) * minutes <
-                                len(best_quality["missing"]) * best_quality["interval_minutes"]):
-                    best, best_quality = records, quality
-                if records and (not backfill or not quality["missing"]):
-                    return records, quality, failures
-                if not records:
-                    failures.append({"source": source, "status": "no_data"})
-            except Exception as error:
-                failures.append({"source": source, "status": "source_error", "error": str(error)})
+            args = (instrument, market, day, segments, until, minutes)
+            providers.append((provider.__name__, minutes, provider, args))
+            if bar_fallback:
+                providers.append((bar_fallback, minutes, sina_ohlcv_bars, args))
+    if market == "HK":
+        providers.append((SINA_HK_POINTS, 1, sina_hk_points, (instrument, day, segments, until)))
+
+    best, best_quality, best_rank, failures = [], None, None, []
+    for source, minutes, fetch, args in providers:
+        try:
+            records = list(fetch(*args))
+        except Exception as error:
+            failures.append({"source": source, "status": "source_error", "error": str(error)})
+            continue
+        if not records:
+            failures.append({"source": source, "status": "no_data"})
+            continue
+        quality = coverage(records, segments, until, minutes)
+        if not quality["missing"] or (not backfill and not has_fallback):
+            return records, quality, failures
+        rank = (quality["missing_minutes"],)
+        if not backfill:
+            latest = max(moment(row["end_at"]).timestamp() for row in records)
+            rank = (-latest, *rank)
+        if best_rank is None or rank < best_rank:
+            best, best_quality, best_rank = records, quality, rank
     return best, best_quality or coverage([], segments, until, 5), failures
 
 
